@@ -1,0 +1,38 @@
+Klik. website credits
+
+Product icon and screenshots by the Klik. project, Tianrui Zheng.
+https://github.com/TerryZheng233/Klik.
+The app icon uses docs/klik-icon.png. The following screenshots are WebP
+conversions of the original PNG files, with no further editorial changes.
+  docs/klik-reservation-green.png  -> reservation-green.webp
+  docs/klik-scrolling-demo.png     -> scrolling-demo.webp
+  docs/klik-ocr-actual.png         -> ocr-actual.webp
+
+The scrolling and text recognition screenshots show excerpts from
+"Wikipedia" and "Coffee" by Wikipedia contributors, with cropping,
+annotations and parts of the app interface displayed over the articles.
+https://en.wikipedia.org/wiki/Wikipedia
+https://en.wikipedia.org/wiki/Coffee
+Creative Commons Attribution-ShareAlike 4.0 International
+https://creativecommons.org/licenses/by-sa/4.0/
+
+"Latte and dark coffee" by Bex Walton, shown in the Coffee article.
+https://commons.wikimedia.org/wiki/File:Latte_and_dark_coffee.jpg
+Creative Commons Attribution 2.0 Generic
+https://creativecommons.org/licenses/by/2.0/
+
+Local font subsets from Google Fonts, SIL Open Font License 1.1
+https://github.com/google/fonts/tree/main/ofl/manrope
+https://github.com/google/fonts/tree/main/ofl/instrumentserif
+https://github.com/google/fonts/tree/main/ofl/notosanssc
+https://github.com/google/fonts/tree/main/ofl/mashanzheng
+Each family's full licence is included alongside its font file.
+
+Tool icons include Lucide paths. See Lucide-LICENSE.txt.
+https://lucide.dev/
+Apple and GitHub icons from Simple Icons 14.15.0 (CC0 1.0).
+https://github.com/simple-icons/simple-icons/tree/14.15.0
+https://creativecommons.org/publicdomain/zero/1.0/
+Apple and GitHub marks belong to their respective owners.
+
+Alpine balloon illustration generated for this website with OpenAI ImageGen.

@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN" class="no-js">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Klik. — 随手截一张，思路不断。</title>
+  <meta name="description" content="Klik. 是一款免费开源的 Mac 截图工具。按下 ⌥A，框选、标注、截长图或提取文字，截完直接粘贴。">
+  <meta name="theme-color" content="#faf9f3">
+  <meta property="og:title" content="Klik. — Screenshots for Mac">
+  <meta property="og:description" content="Capture, annotate and copy without leaving the app you're in. Free and open source.">
+  <meta property="og:image" content="assets/alto.webp">
+  <link rel="icon" type="image/png" href="assets/klik.png">
+  <link rel="apple-touch-icon" href="assets/klik.png">
+  <link rel="stylesheet" href="styles.css">
+  <script>
+    document.documentElement.classList.remove('no-js');
+    if (new URLSearchParams(location.search).get('lang') === 'en') document.documentElement.lang = 'en';
+  </script>
+  <script src="app.js" defer></script>
+  <script src="capture.js" defer></script>
+</head>
+<body id="top">
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true" width="0" height="0">
+    <symbol id="i-github" viewBox="0 0 24 24"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></symbol>
+    <symbol id="i-apple" viewBox="0 0 24 24"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
+    <symbol id="i-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/></symbol>
+    <symbol id="i-rectangle-horizontal" viewBox="0 0 24 24"><rect width="20" height="12" x="2" y="6" rx="2" /></symbol>
+    <symbol id="i-arrow-up-right" viewBox="5 5 14 14"><path d="M7 7h10v10" /> <path d="M7 17 17 7" /></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" /> <path d="m15 5 4 4" /></symbol>
+    <symbol id="i-grid-3x3" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" /> <path d="M3 9h18" /> <path d="M3 15h18" /> <path d="M9 3v18" /> <path d="M15 3v18" /></symbol>
+    <symbol id="i-undo" viewBox="0 0 24 24"><path d="M3 7v6h6" /> <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" /></symbol>
+    <symbol id="i-redo" viewBox="0 0 24 24"><path d="M21 7v6h-6" /> <path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13" /></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 15V3" /> <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /> <path d="m7 10 5 5 5-5" /></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18" /> <path d="m6 6 12 12" /></symbol>
+    <symbol id="i-scroll-capture" viewBox="0 0 24 24"><path d="M5 7V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v3M5 17v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/> <path d="M5 10.5v3m14-3v3"/> <path d="M12 7v10m-2.5-7.5L12 7l2.5 2.5m-5 5L12 17l2.5-2.5"/></symbol>
+    <symbol id="i-scan-text" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M7 8h10M7 12h10M7 16h6"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.6"/><ellipse cx="12" cy="12" rx="4.1" ry="9.6"/><path d="M2.6 12h18.8"/></symbol>
+    <symbol id="i-open" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m8 5 7 7-7 7"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 8h18M3 16h18"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4.6A1.6 1.6 0 0 1 8.4 3.2l12 7.4a1.65 1.65 0 0 1 0 2.8l-12 7.4A1.6 1.6 0 0 1 6 19.4z" stroke="none" fill="currentColor"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="15" rx="3" stroke="none" fill="currentColor"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 1.9 6.6"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 10V4h6M14 4h6v6M20 14v6h-6M10 20H4v-6"/></symbol>
+    <symbol id="i-move" viewBox="0 0 24 24"><path d="M3 12h18m-3-3 3 3-3 3M6 9l-3 3 3 3M12 3v18m-3-3 3 3 3-3M9 6l3-3 3 3"/></symbol>
+    <symbol id="i-clipboard" viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="5" rx="2"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2M9 14l2 2 4-4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+  </svg>
+  <a class="skip" href="#main" data-en="Skip to content">跳到正文</a>
+  <header class="mast wrap">
+    <a href="#top" class="brand" aria-label="Klik."><img width="44" height="44" src="assets/klik.png" alt=""><span>Klik<span>.</span></span></a>
+    <nav id="navigation" aria-label="页面导航" data-label="Page navigation">
+      <a href="#features" data-en="Features">功能亮点</a>
+      <a href="#shortcuts" data-en="Shortcuts">快捷键</a>
+      <a href="#faq" data-en="FAQ">常见问题</a>
+    </nav>
+    <div class="links">
+      <a class="github row" href="https://github.com/TerryZheng233/Klik." target="_blank" rel="noopener" aria-label="GitHub"><svg class="icon solid"><use href="#i-github"/></svg><span>GitHub</span><svg class="icon small"><use href="#i-open"/></svg></a>
+      <span class="divider" aria-hidden="true"></span>
+      <button type="button" id="language" class="row" aria-label="Switch to English" data-label="切换到简体中文"><svg class="icon"><use href="#i-globe"/></svg><span data-en="中文">EN</span></button>
+      <button type="button" id="menu" aria-controls="navigation" aria-expanded="false" aria-label="导航菜单" data-label="Menu"><svg class="icon"><use href="#i-menu"/></svg></button>
+    </div>
+  </header>
+  <main id="main">
+    <section class="intro wrap" aria-labelledby="headline">
+      <h1 id="headline"><span class="lead" data-en="Take a shot.">随手截一张，</span><em><span data-en="Stay in flow.">思路不断。</span><svg aria-hidden="true" class="swoosh" viewBox="0 0 302 24" preserveAspectRatio="none"><path d="M3.5 18.1Q78 2.7 182 5.2Q248 5.7 297.7 12.7Q241 8.4 171 9.2Q98 10.7 3.5 18.1Z"/><path d="M41 21Q169 4 271 14Q201 9 41 21Z"/></svg></em></h1>
+      <p class="subtitle"><span data-en="A free screenshot app for Mac. ">轻巧的 Mac 截图工具，</span><span data-en="Mark up images, capture long pages and copy text.">能标注、截长图，还能复制图里的字。</span></p>
+      <div class="hero-actions row">
+        <a class="pill download" href="https://github.com/TerryZheng233/Klik./releases/download/v0.1.23/Klik-0.1.23-arm64.dmg" aria-describedby="system"><svg class="icon solid"><use href="#i-apple"/></svg><span data-en="Download for Mac">免费下载 Mac 版</span></a>
+        <button id="play" class="pill secondary" aria-controls="studio"><svg class="icon"><use href="#i-play"/></svg><span data-en="Watch demo">观看演示</span></button>
+      </div>
+      <div class="studio" id="studio" role="region" aria-label="在示例风景图中试用截图和标注" data-label="Try selecting and annotating the sample landscape">
+        <div id="canvas-area" tabindex="0" role="group" aria-describedby="hint" aria-label="方向键移动选区，按住 Shift 调整大小，回车复制，Esc 取消" data-label="Move with arrow keys, resize with Shift and an arrow key, copy with Enter or cancel with Escape">
+          <img id="landscape" src="assets/alto.webp" width="1922" height="818" alt="一只红色热气球飞过群山环抱的蓝色湖泊" data-alt="A vermilion hot-air balloon above a blue Alpine lake" draggable="false" fetchpriority="high">
+          <canvas id="ink" aria-hidden="true"></canvas>
+          <div id="selection">
+            <span class="dimensions" aria-hidden="true">884 × 486</span>
+            <i data-handle="nw"></i><i data-handle="n"></i><i data-handle="ne"></i><i data-handle="e"></i>
+            <i data-handle="se"></i><i data-handle="s"></i><i data-handle="sw"></i><i data-handle="w"></i>
+          </div>
+        </div>
+        <div id="loupe" aria-hidden="true" hidden><canvas width="112" height="112"></canvas></div>
+        <div class="tools" id="tools" role="group" aria-label="样图标注工具" data-label="Sample annotation tools">
+          <button data-tool="circle" aria-pressed="false" aria-label="椭圆" data-label="Ellipse"><svg class="icon"><use href="#i-circle"/></svg></button>
+          <button data-tool="rect" aria-pressed="false" aria-label="矩形" data-label="Rectangle"><svg class="icon"><use href="#i-rectangle-horizontal"/></svg></button>
+          <button data-tool="arrow" aria-pressed="false" aria-label="箭头" data-label="Arrow"><svg class="icon"><use href="#i-arrow-up-right"/></svg></button>
+          <button data-tool="pen" aria-pressed="false" aria-label="画笔" data-label="Pen"><svg class="icon"><use href="#i-pencil"/></svg></button>
+          <button data-tool="mosaic" aria-pressed="false" aria-label="马赛克" data-label="Pixelate"><svg class="icon"><use href="#i-grid-3x3"/></svg></button>
+          <button id="colour" aria-label="切换颜色" data-label="Change colour"><span></span></button>
+          <span class="tool-line"></span>
+          <button id="undo" aria-label="撤销" data-label="Undo"><svg class="icon"><use href="#i-undo"/></svg></button>
+          <button id="redo" aria-label="重做" data-label="Redo"><svg class="icon"><use href="#i-redo"/></svg></button>
+          <span class="tool-line"></span>
+          <button id="save" aria-label="保存选区为 PNG" data-label="Save selection as PNG"><svg class="icon"><use href="#i-download"/></svg></button>
+          <button id="dismiss" aria-label="取消选区" data-label="Deselect"><svg class="icon"><use href="#i-x"/></svg></button>
+          <button id="copy" aria-label="复制选区" data-label="Copy selection"><svg class="icon"><use href="#i-check"/></svg></button>
+        </div>
+        <div class="pointer" aria-hidden="true">
+          <svg viewBox="0 0 34 41"><path d="M3 2.8a1 1 0 0 1 1.6-.85L31 23.4a1.1 1.1 0 0 1-.63 1.96l-11 .1 5.8 10.15a1.3 1.3 0 0 1-.44 1.8l-4.3 2.25a1.3 1.3 0 0 1-1.8-.48L12.7 29.1 5 37.2a1.15 1.15 0 0 1-2-.8z" stroke-linejoin="round" stroke="#fff" stroke-width="2.3" fill="#181b17"/></svg>
+        </div>
+        <div class="pulse" aria-hidden="true"></div>
+        <div class="demo-result" aria-hidden="true">
+          <canvas id="cutout"></canvas>
+          <span class="row"><svg class="icon"><use href="#i-clipboard"/></svg><span data-en="Demo · Copied">演示 · 已复制</span></span>
+        </div>
+        <div class="toast" role="status" aria-live="polite"></div>
+      </div>
+      <div class="under-image">
+        <span class="row" id="hint"><svg class="icon"><use href="#i-move"/></svg><span data-en="Drag on the picture to try Klik.">在图中拖一拖，试试框选和标注</span></span>
+        <button class="row" id="reset"><svg class="icon"><use href="#i-refresh"/></svg><span data-en="Reset">重置</span></button>
+      </div>
+    </section>
+    <section id="features" class="features wrap" aria-labelledby="feature-title">
+      <div class="feature-copy">
+        <h2 id="feature-title" data-en="More than a screenshot.">不止截个图。</h2>
+        <div class="feature-list">
+          <button aria-controls="shot-0" aria-expanded="true">
+            <svg class="icon"><use href="#i-pencil"/></svg>
+            <span><strong data-en="Mark it up">标重点，藏细节</strong><span class="feature-body"><span data-en="Circle a time, draw an arrow or hide a name. Press Enter, then paste straight into your chat.">圈出时间，画个箭头，再用纯色遮住姓名。按下回车，就能把标好的图粘贴到聊天里。</span></span></span>
+          </button>
+          <button aria-controls="shot-1" aria-expanded="false">
+            <svg class="icon"><use href="#i-scroll-capture"/></svg>
+            <span><strong data-en="Scrolling capture">滚动截长图</strong><span class="feature-body"><span data-en="Scroll down an article or across a wide table. Klik stitches it all into one image.">长文章往下滚，宽表格横着滚。Klik 边滚边拼，来回滚动也能接着截。</span></span></span>
+          </button>
+          <button aria-controls="shot-2" aria-expanded="false">
+            <svg class="icon"><use href="#i-scan-text"/></svg>
+            <span><strong data-en="Copy text">把图里的字复制出来</strong><span class="feature-body"><span data-en="Select text in a picture, check it and copy it. Recognition runs entirely on your Mac.">框选图片里的文字，对照原图校对，改好再复制。整个识别过程都在 Mac 上完成。</span></span></span>
+          </button>
+        </div>
+      </div>
+      <div class="showcase">
+        <button class="shot markup" id="shot-0" aria-label="放大查看标注界面" data-label="Enlarge the annotation screenshot">
+          <img src="assets/reservation-green.webp" loading="lazy" alt="在餐厅预订截图里标记用餐日期，并遮盖联系方式" data-alt="A restaurant booking with a marked date and obscured contact details" width="1585" height="992">
+        </button>
+        <button class="shot scroll" id="shot-1" aria-label="放大查看长图预览" data-label="Enlarge the scrolling capture screenshot" hidden>
+          <img src="assets/scrolling-demo.webp" loading="lazy" alt="在 Klik 的长图预览里查看拼接好的维基百科页面" data-alt="A Wikipedia article in the scrolling screenshot preview" width="760" height="790">
+        </button>
+        <button class="shot ocr" id="shot-2" aria-label="放大查看文字识别界面" data-label="Enlarge the text recognition screenshot" hidden>
+          <img src="assets/ocr-actual.webp" loading="lazy" alt="咖啡条目的截图和对应的本机文字识别结果" data-alt="A screenshot of an article on coffee with text recognised on the Mac" width="1900" height="1930">
+        </button>
+        <span class="expand" aria-hidden="true"><svg class="icon"><use href="#i-expand"/></svg></span>
+      </div>
+    </section>
+    <section id="shortcuts" class="shortcuts wrap" aria-labelledby="key-title">
+      <div class="key-intro">
+        <h2 id="key-title" data-en="At your fingertips.">指尖就能完成。</h2>
+        <p data-en="Start with ⌥A, or set a shortcut of your own.">按 ⌥A 开始，也可以换成自己习惯的快捷键。</p>
+        <div id="caps" class="caps" aria-hidden="true"><span class="key wide">⌥<small>option</small></span><span class="key">A</span></div>
+      </div>
+      <div class="key-list">
+        <button type="button" data-keys="option,A" aria-pressed="true"><span data-en="Start a screenshot">开始截图</span><span><kbd>⌥</kbd><kbd>A</kbd></span></button>
+        <button type="button" data-keys="space,click" aria-pressed="false"><span data-en="Capture a window">按住空格，单击窗口</span><span><kbd>Space</kbd><kbd><svg viewBox="0 0 24 24" class="icon"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M5 10h14M12 2v8M9 5v2"/></svg></kbd></span></button>
+        <button type="button" data-keys="command,Z" aria-pressed="false"><span data-en="Undo a mark">撤销上一步标注</span><span><kbd>⌘</kbd><kbd>Z</kbd></span></button>
+        <button type="button" data-keys="return" aria-pressed="false"><span data-en="Copy a screenshot">复制截图</span><span><kbd>Enter</kbd></span></button>
+        <button type="button" data-keys="esc" aria-pressed="false"><span data-en="Cancel a screenshot">取消截图</span><span><kbd>Esc</kbd></span></button>
+      </div>
+    </section>
+    <section class="faq wrap" id="faq" aria-labelledby="faq-title">
+      <h2 id="faq-title" data-en="Good to know.">常见问题</h2>
+      <div class="faq-list">
+        <details>
+          <summary data-en="Is Klik free? Which Macs can run it?">Klik 免费吗？支持哪些 Mac？</summary>
+          <p><span data-en="Yes. Klik is free and open source. The current download is for Apple silicon Macs running macOS 14 or later. Intel Macs are not supported.">Klik 免费且开源。当前安装包支持搭载 Apple 芯片、运行 macOS 14 或更新系统的 Mac。暂不支持 Intel 芯片。</span> <a href="https://github.com/TerryZheng233/Klik." target="_blank" rel="noopener" data-en="View source on GitHub ↗">查看源代码 ↗</a></p>
+        </details>
+        <details>
+          <summary data-en="How do I install it?">第一次安装要做什么？</summary>
+          <p><span data-en="Open the DMG and drag Klik.app into Applications. Start Klik and follow the practice guide. The GitHub build has not been notarised by Apple. If macOS blocks the app, check the download source and read the installation guide.">打开下载的 DMG，把 Klik.app 拖进「应用程序」。启动后跟着引导试截一次。GitHub 下载版尚未经过 Apple 公证，若系统拦截，请先核对下载来源，再查看安装说明。</span> <a id="install-help" href="https://github.com/TerryZheng233/Klik./blob/main/README.zh-CN.md#安装-klik" target="_blank" rel="noopener" data-en="Installation guide ↗">安装说明 ↗</a></p>
+        </details>
+        <details>
+          <summary data-en="Why does macOS ask for screen recording permission?">为什么需要屏幕录制权限？</summary>
+          <p data-en="Klik needs permission to read the pixels you select. Open System Settings → Privacy &amp; Security → Screen &amp; System Audio Recording, enable Klik and reopen it if prompted.">Klik 需要这项权限才能读取你选中的画面。打开「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」，开启 Klik。若系统提示，请重新打开应用。</p>
+        </details>
+        <details>
+          <summary data-en="Where do screenshots go?">截完的图片存在哪里？</summary>
+          <p data-en="Press Enter to copy to the clipboard. By default, Klik also keeps the last 10 captures on your Mac. Open k. in the menu bar to review or clear them. Turn off history in Settings to stop saving new captures. Use the download button to save a PNG to your chosen folder.">按回车会把图片复制到剪贴板。Klik 默认在本机保留最近 10 张截图，点菜单栏的 k. 就能查看或清空。在设置中关闭历史记录后，不再保存新截图。需要 PNG 文件时，点下载按钮就能存到自己选的文件夹。</p>
+        </details>
+      </div>
+    </section>
+    <section id="download" class="outro" aria-label="下载 Klik" data-label="Download Klik">
+      <div class="wrap">
+        <img src="assets/klik.png" width="80" height="80" alt="">
+        <h2 data-en="Ready when you are.">下一张，用 Klik.</h2>
+        <a class="pill download" href="https://github.com/TerryZheng233/Klik./releases/download/v0.1.23/Klik-0.1.23-arm64.dmg" aria-describedby="system"><svg class="icon solid"><use href="#i-apple"/></svg><span data-en="Download for Mac">免费下载 Mac 版</span></a>
+        <p id="system">v0.1.23 <span>·</span> macOS 14+ <span>·</span> <span data-en="Apple silicon">Apple 芯片</span></p>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>© 2026 Tianrui Zheng</span>
+    <a id="credits" href="https://github.com/TerryZheng233/Klik./blob/main/README.zh-CN.md#截图来源" data-en="Image credits ↗" target="_blank" rel="noopener">截图来源 ↗</a>
+    <a href="https://github.com/TerryZheng233/Klik./releases" data-en="Release notes ↗" target="_blank" rel="noopener">更新日志 ↗</a>
+    <a href="https://github.com/TerryZheng233/Klik." target="_blank" rel="noopener">GitHub ↗</a>
+    <a class="to-top" href="#top" aria-label="返回顶部" data-label="Back to top"><svg class="icon" viewBox="0 0 24 24"><path d="M12 21V4m-7 7 7-7 7 7"/></svg></a>
+  </footer>
+  <dialog id="lightbox" aria-label="截图预览" data-label="Screenshot preview">
+    <button type="button" aria-label="关闭预览" data-label="Close preview"><svg class="icon"><use href="#i-x"/></svg></button>
+    <img alt="">
+    <p hidden data-en="Copy the picture here, or save it as a PNG.">可以直接复制这张图，或存成 PNG。</p>
+    <a hidden download="Klik.png" class="pill" data-en="Save PNG">保存 PNG</a>
+  </dialog>
+</body>
+</html>
