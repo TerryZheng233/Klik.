@@ -58,12 +58,14 @@ Click a box, arrow, text, or pen mark to show its outline or handles, then drag 
 
 Some apps may prevent their windows from appearing in screenshots. On some Macs, this can include WeChat, even when its window is visible on screen.
 
+For sensitive details, use **Color cover** and leave a margin around the text. Pixelate and Soft brush leave solid covers intact and sample only the selected area.
+
 To move or remove a cover stroke, click it to select it, then drag it or press **Delete**. Press **⌘Z** to restore it. In recent screenshot previews, choose **Delete**, then **Confirm** to remove one image.
 
 ## Scrolling screenshots
 
 1. Frame the part of the page or app that scrolls, then click **Scrolling Screenshot** in the toolbar.
-2. Scroll inside the selection at a steady pace. The first detected movement sets the axis. You can scroll up and down or left and right, including reversing direction on that axis.
+2. Scroll inside the selection at a steady pace. The first detected movement sets the axis. You can scroll up and down or left and right, including reversing direction on that axis. When there is room, a thumbnail shows the stitched image and its dimensions as you scroll.
 3. If there’s more to capture outside the selection at the top or bottom of a vertical scroll, click **Extend** when it appears. Scroll to move the selection toward that edge, then click the green **✓** or press **Enter** to preview. Click **Done** to preview without extending.
 4. Scroll to browse the preview, or hold **Command** and scroll over the image to zoom. Use **Crop** to adjust the final area. Enter applies it, Esc cancels it, and Undo restores the earlier area. Press **Enter** or click **✓** to copy the image, or use **↓** to save a PNG at its full resolution.
 
@@ -124,7 +126,7 @@ These steps create an exception for the app. If you don’t see the option, or y
 
 ## Recent screenshots and settings
 
-Find your recent screenshots under **k.** in the menu bar. They’re stored on your Mac, and you can select one to preview or copy it again. To clear the list, click **Clear All**, then click the red **Confirm** button in the same spot. Klik. keeps 10 by default. In settings, you can turn off new history or change the limit to 5, 10, 20, or 50 screenshots. Turning it off keeps existing history until you clear it. When the limit is reached, the oldest captures are removed.
+Find your recent screenshots under **k.** in the menu bar. They’re stored on your Mac. Click a screenshot to preview it, or hover over its row to copy it, save a PNG or delete it. To clear the list, click **Clear All**, then click the red **Confirm** button in the same spot. Klik. keeps 10 by default. In settings, you can turn off new history or change the limit to 5, 10, 20, or 50 screenshots. Turning it off keeps existing history until you clear it. When the limit is reached, the oldest captures are removed.
 
 ![Klik. showing the recent screenshots menu with image thumbnails.](docs/klik-history-demo.png)
 

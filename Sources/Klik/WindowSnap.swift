@@ -6,9 +6,7 @@ struct WindowSnap: Equatable {
     let frame: CGRect
     var usesDesktopImage = false
 
-    static func candidates(on displayID: CGDirectDisplayID, canvasSize: CGSize,
-                           available: Set<CGWindowID>) -> [WindowSnap] {
-        let display = CGDisplayBounds(displayID)
+    static func onScreenWindows(available: Set<CGWindowID>) -> [WindowSnap] {
         guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                       kCGNullWindowID) as? [[String: Any]]
         else { return [] }
@@ -17,11 +15,15 @@ struct WindowSnap: Equatable {
                   let id = window[kCGWindowNumber as String] as? CGWindowID, available.contains(id),
                   let alpha = window[kCGWindowAlpha as String] as? Double, alpha > 0,
                   let bounds = window[kCGWindowBounds as String] as? [String: Any],
-                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  let local = localFrame(frame, display: display, canvasSize: canvasSize)
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary)
             else { return nil }
-            return WindowSnap(id: id, frame: local)
+            return WindowSnap(id: id, frame: frame)
         }
+    }
+
+    func onDisplay(_ display: CGRect, canvasSize: CGSize) -> WindowSnap? {
+        guard let local = Self.localFrame(frame, display: display, canvasSize: canvasSize) else { return nil }
+        return WindowSnap(id: id, frame: local)
     }
 
     static func localFrame(_ frame: CGRect, display: CGRect, canvasSize: CGSize) -> CGRect? {

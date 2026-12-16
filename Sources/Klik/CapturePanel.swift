@@ -72,12 +72,12 @@ enum PreparedCaptureExport {
     }
     enum Failure: Error, Equatable { case render, download }
 
-    static func make(image: CGImage, destination: CaptureView.Destination,
+    static func make(image: CGImage, destination: CaptureView.Destination, eagerTIFF: Bool = true,
                      saveOverride: ((Data) throws -> Void)? = nil) throws -> Result {
         guard let png = CaptureImage.png(image) else { throw Failure.render }
         switch destination {
         case .clipboard:
-            return Result(png: png, tiff: ClipboardImage.tiff(image), download: nil)
+            return Result(png: png, tiff: eagerTIFF ? ClipboardImage.tiff(image) : nil, download: nil)
         case .downloads:
             do {
                 let pending = try saveOverride.map { save in CaptureDownload.Pending { try save(png) } }
@@ -122,7 +122,7 @@ final class CapturePanel: NSPanel {
          },
          saveDownload: ((Data) throws -> Void)? = nil,
          pasteboard: NSPasteboard = .general,
-         recordCapture: ((Data) async -> Void)? = nil,
+         recordCapture: ((Data) -> Void)? = nil,
          finish: @escaping (Outcome) -> Void) {
         canvas = CaptureView(background: CaptureImage(image: image, size: frame.size),
                              windowTargets: windowTargets, strings: strings, guided: guided,
@@ -147,6 +147,7 @@ final class CapturePanel: NSPanel {
     }
 
     var isRecognizingText: Bool { canvas.isRecognizingText }
+    var isExporting: Bool { canvas.isExporting }
     var isWindowSnapHeld: Bool {
         get { canvas.isWindowSnapHeld }
         set { canvas.setWindowSnapHeld(newValue, at: mouseLocationOutsideOfEventStream) }
@@ -177,6 +178,15 @@ final class CapturePanel: NSPanel {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .scrollWheel && canvas.adjustMarkupSize(with: event) { return }
+        // Window capture can finish while Space is still held.
+        if isWindowSnapHeld, event.type == .keyDown || event.type == .keyUp,
+           Int(event.keyCode) == kVK_Space {
+            if event.type == .keyUp {
+                isWindowSnapHeld = false
+                return
+            }
+            if event.isARepeat { return }
+        }
         if canvas.isRecognizingText {
             let composing = (firstResponder as? NSTextView)?.hasMarkedText() ?? false
             let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
@@ -224,10 +234,6 @@ final class CapturePanel: NSPanel {
             return
         }
         if event.type == .flagsChanged { canvas.selectionModifiersChanged(event.modifierFlags) }
-        if event.type == .keyUp, Int(event.keyCode) == kVK_Space, isWindowSnapHeld {
-            isWindowSnapHeld = false
-            return
-        }
         if event.type == .keyDown {
             let key = Int(event.keyCode)
             let composing = (firstResponder as? NSTextView)?.hasMarkedText() ?? false
@@ -336,6 +342,8 @@ private final class BrushOutline: NSView {
 
 private final class MosaicCursorView: NSView {
     var source: CaptureImage?
+    var selection = CGRect.zero
+    var marks: [Mark] = []
     var capturePoint = CGPoint.zero
     var diameter: CGFloat = 30
     var imageScale: CGFloat = 1
@@ -350,8 +358,9 @@ private final class MosaicCursorView: NSView {
         context.translateBy(x: bounds.midX, y: bounds.midY)
         context.scaleBy(x: imageScale, y: imageScale)
         context.translateBy(x: -capturePoint.x, y: -capturePoint.y)
-        Mark.mosaic([capturePoint], diameter: diameter, style: style, color: color)
-            .draw(in: context, background: source, isPreview: true)
+        context.clip(to: selection)
+        let dab = Mark.mosaic([capturePoint], diameter: diameter, style: style, color: color)
+        source.drawMarks(in: context, selection: selection, marks: marks, preview: dab, previewOnly: true)
         context.restoreGState()
         let outline = NSBezierPath(ovalIn: bounds.insetBy(dx: 2, dy: 2))
         NSColor.black.withAlphaComponent(0.85).setStroke()
@@ -558,9 +567,11 @@ final class CaptureView: NSView {
         case cropMove(CGRect, CGPoint)
     }
 
-    private struct EditSnapshot {
-        let marks: [Mark]
-        let selection: CGRect?
+    // Only an explicit long-image crop owns the selection. Moving or resizing an
+    // ordinary capture is independent of the annotation undo stack.
+    private enum EditSnapshot {
+        case marks([Mark])
+        case crop(CGRect)
     }
 
     enum Pointer: Equatable {
@@ -660,8 +671,7 @@ final class CaptureView: NSView {
     private weak var documentToolbarHost: NSView?
     private var documentExportInProgress = false
     private var exportTask: Task<Void, Never>?
-    var isExporting: Bool { documentExportInProgress }
-    private var exportCommitted = false
+    var isExporting: Bool { documentExportInProgress || copyWhenWindowReady }
     var onDocumentExport: ((Destination, CGImage) -> Void)?
     var onDocumentStatus: ((String) -> Void)?
     var onDocumentSizeChange: ((CGSize) -> Void)?
@@ -680,7 +690,7 @@ final class CaptureView: NSView {
     private var doubleClickStart: CGPoint?
     private var copyWhenWindowReady = false
     private let pasteboard: NSPasteboard
-    private let recordCapture: ((Data) async -> Void)?
+    private let recordCapture: ((Data) -> Void)?
     private let strings: AppStrings
     private let finish: (CapturePanel.Outcome) -> Void
     private let coach: CaptureCoach?
@@ -720,7 +730,8 @@ final class CaptureView: NSView {
     private let undoButton = HoverButton()
     private let redoButton = HoverButton()
     private let inkButton = HoverButton()
-    private weak var downloadButton: NSButton?
+    private weak var downloadButton: HoverButton?
+    private weak var scrollCaptureButton: HoverButton?
     private var toolbarButtons: [NSButton] = []
     private var toolButtons: [Tool: NSButton] = [:]
     private var paletteButtons: [Ink: NSButton] = [:]
@@ -733,10 +744,10 @@ final class CaptureView: NSView {
     private var draftSelection: CGRect?
     private(set) var isWindowSnapHeld = false
     private var hoveredWindow: CGRect?
+    private var usingSystemWindowSnapCursor = false
     private(set) var marks: [Mark] = []
     private var undoMarks: [EditSnapshot] = []
     private var redoMarks: [EditSnapshot] = []
-    private var snapshot: EditSnapshot { EditSnapshot(marks: marks, selection: selection) }
     private(set) var cropRect: CGRect?
     private var cropBounds: CGRect?
     var isCropping: Bool { cropRect != nil }
@@ -770,7 +781,7 @@ final class CaptureView: NSView {
          recognizeText: @escaping (CGImage) async throws -> String = { image in try TextRecognition.recognize(image) },
          saveDownload: ((Data) throws -> Void)? = nil,
          pasteboard: NSPasteboard = .general,
-         recordCapture: ((Data) async -> Void)?,
+         recordCapture: ((Data) -> Void)?,
          finish: @escaping (CapturePanel.Outcome) -> Void) {
         self.desktop = background
         self.isDocument = documentSize != nil
@@ -872,6 +883,9 @@ final class CaptureView: NSView {
     func cancelWindowCapture() {
         recognitionTask?.cancel()
         recognitionTask = nil
+        recognitionRedraw?.cancel()
+        recognitionRedraw = nil
+        background.clearRenderCache()
         ocrRefreshWork?.cancel()
         ocrRefreshWork = nil
         recognitionView?.removeFromSuperview()
@@ -899,28 +913,58 @@ final class CaptureView: NSView {
         sizeFeedback.isHidden = true
         mosaicScrollHint.isHidden = true
         eyedropperPreview.isHidden = true
+        if !systemCursorHidden, pointer != nil || usingSystemWindowSnapCursor {
+            NSCursor.arrow.set()
+        }
+        hideOverlayPointer()
+        pointer = nil
+        usingSystemWindowSnapCursor = false
+    }
+
+    private func hideOverlayPointer() {
         if systemCursorHidden {
             CGDisplayShowCursor(CGMainDisplayID())
             systemCursorHidden = false
-        } else if pointer != nil {
-            NSCursor.arrow.set()
         }
         pointerView.isHidden = true
-        pointer = nil
+    }
+
+    private func showSystemArrow() {
+        clearPointer()
+        NSCursor.arrow.set()
     }
 
     func updatePointer(at windowPoint: CGPoint, force: Bool = false) {
+        guard isDocument || !isExporting else { return }
         let point = convert(windowPoint, from: nil)
-        let candidate = isWindowSnapHeld && canSnapToWindow && drag == nil
+        let isWindowSnapping = isWindowSnapHeld && canSnapToWindow && drag == nil
+        let candidate = isWindowSnapping
             ? WindowSnap.target(at: point, in: windowTargets)?.frame.intersection(bounds) : nil
         if hoveredWindow != candidate {
+            // Only the old and new apertures and their outlines have changed.
+            if let hoveredWindow { setNeedsDisplay(hoveredWindow.insetBy(dx: -3, dy: -3)) }
+            if let candidate { setNeedsDisplay(candidate.insetBy(dx: -3, dy: -3)) }
             hoveredWindow = candidate
-            needsDisplay = true
         }
         guard (isDocument ? visibleRect : bounds).contains(point) else {
             clearPointer()
             return
         }
+        if isWindowSnapping {
+            // Use the system pointer so it stays responsive while the highlight redraws.
+            let next: Pointer
+            if candidate != nil { next = .hand }
+            else if coach?.hitTest(point) != nil { next = .arrow }
+            else { next = .crosshair }
+            if !usingSystemWindowSnapCursor {
+                hideOverlayPointer()
+                pointer = nil
+                usingSystemWindowSnapCursor = true
+            }
+            next.cursor.set()
+            return
+        }
+        usingSystemWindowSnapCursor = false
 
         let next: Pointer
         if (pickingCoverColor || pickingInkColor) && (recognitionView?.capturePoint(at: point) != nil || (recognitionView == nil && background.frame.contains(point))) {
@@ -942,8 +986,6 @@ final class CaptureView: NSView {
                         marks[index].hitTest(imagePoint) || arrowHandle(for: marks[index], at: imagePoint) != nil { next = .move }
                 else { next = .canvasPoint }
             } else { next = .arrow }
-        } else if hoveredWindow != nil {
-            next = .hand
         } else if let cropRect {
             if let handle = Selection.Handle.hit(at: point, in: cropRect) { next = .resize(handle) }
             else { next = .crosshair }
@@ -1004,10 +1046,12 @@ final class CaptureView: NSView {
             sizeOutline.frame.origin = CGPoint(x: point.x - sizeOutline.frame.width / 2,
                                                y: point.y - sizeOutline.frame.height / 2)
         }
-        if showBrush {
+        if showBrush, let selection {
             let size = mosaicDiameter * scale + 4
             brushOutline.frame = CGRect(x: point.x - size / 2, y: point.y - size / 2, width: size, height: size)
             brushOutline.source = background
+            brushOutline.selection = selection
+            brushOutline.marks = marks
             brushOutline.capturePoint = recognitionView?.capturePoint(at: point) ?? point
             brushOutline.diameter = mosaicDiameter
             brushOutline.imageScale = scale
@@ -1216,13 +1260,13 @@ final class CaptureView: NSView {
         if let index, let updated, updated != marks[index] {
             let now = ProcessInfo.processInfo.systemUptime
             if scrollUndoIndex != index || now - lastScrollUndoTime > 0.6 {
-                undoMarks.append(snapshot)
+                undoMarks.append(.marks(marks))
                 redoMarks.removeAll()
             }
             scrollUndoIndex = index
             lastScrollUndoTime = now
             marks[index] = updated
-            background.clearSampleCache()
+            background.clearRenderCache()
             if affectsMosaic, let recognitionView {
                 recognitionTask?.cancel()
                 recognitionTask = nil
@@ -1330,8 +1374,8 @@ final class CaptureView: NSView {
         if selection != nil, draftSelection == nil {
             context.saveGState()
             context.clip(to: active)
-            for (index, mark) in marks.enumerated() where index != editingTextMark?.index { mark.draw(in: context, background: background) }
-            preview?.draw(in: context, background: background, isPreview: true)
+            background.drawMarks(in: context, selection: active, marks: marks, preview: preview,
+                                 excluding: editingTextMark?.index)
             if let selectedMark, marks.indices.contains(selectedMark) {
                 let mark = marks[selectedMark]
                 if let arrow = mark.arrowGeometry {
@@ -1542,14 +1586,14 @@ final class CaptureView: NSView {
             if let target = lastWindowClick, target.frame.contains(point) {
                 drag = nil
                 draftSelection = nil
-                if windowCaptureTask != nil {
-                    copyWhenWindowReady = true
-                } else if windowImage != nil || target.usesDesktopImage {
+                if windowCaptureTask != nil || windowImage != nil || target.usesDesktopImage {
                     export(.clipboard)
                 }
                 return
             }
-            if tool == nil, textField == nil, selection?.contains(point) == true {
+            // Only a press on empty selection space starts a selection move.
+            // Marks and resize handles keep their own double-click behaviour.
+            if case .move = drag, selection?.contains(point) == true {
                 drag = nil
                 draftSelection = nil
                 export(.clipboard)
@@ -1582,7 +1626,7 @@ final class CaptureView: NSView {
         case .moveMark(let index, _, _, let before), .resizeArrow(let index, _, _, _, let before),
              .resizeMark(let index, _, _, _, let before):
             if before.indices.contains(index), marks.indices.contains(index), before[index] != marks[index] {
-                undoMarks.append(EditSnapshot(marks: before, selection: selection))
+                undoMarks.append(.marks(before))
                 redoMarks.removeAll()
             }
         default: break
@@ -1641,6 +1685,9 @@ final class CaptureView: NSView {
                 self.copyWhenWindowReady = false
                 self.report(self.strings(.windowCaptureFailed))
                 self.refresh()
+                if let window = self.window, window.isVisible, window.isKeyWindow {
+                    self.updatePointer(at: window.mouseLocationOutsideOfEventStream, force: true)
+                }
             }
         }
     }
@@ -1806,6 +1853,7 @@ final class CaptureView: NSView {
             MarkupToolbarLayout.configureButton(scrollButton, symbol: "scroll-capture", fallback: "arrow.up.and.down",
                                                 label: strings(.toolScrollCapture), target: self, action: #selector(beginScrollCapture))
             toolbarButtons.append(scrollButton)
+            scrollCaptureButton = scrollButton
         }
         let actions: [(String, UIKey, UIKey, Selector)] = [
             ("download", .toolDownload, .practiceDownload, #selector(download)),
@@ -1843,7 +1891,10 @@ final class CaptureView: NSView {
         MarkupToolbarLayout.arrange(buttons: visible, width: width)
     }
 
-    func pinDocumentToolbar(to host: NSView, inset: CGFloat) -> CGRect {
+    // Crop, colour, undo, redo, save, cancel and copy accompany the drawing tools.
+    static let documentToolbarWidth = MarkupToolbarLayout.width(buttonCount: Tool.allCases.count + 7)
+
+    func pinDocumentToolbar(to host: NSView, inset: CGFloat, verticalOffset: CGFloat = 0) -> CGRect {
         documentToolbarHost = host
         toolbar.identifier = NSUserInterfaceItemIdentifier("scrollPreviewToolbar")
         for view in [toolbar, palette, mosaicOptions] {
@@ -1851,13 +1902,17 @@ final class CaptureView: NSView {
             host.addSubview(view)
         }
         layoutToolbarButtons(maximumWidth: host.bounds.width - 2 * inset)
-        toolbar.setFrameOrigin(CGPoint(x: host.bounds.maxX - toolbar.frame.width - inset, y: inset))
+        toolbar.setFrameOrigin(CGPoint(x: host.bounds.maxX - toolbar.frame.width - inset, y: inset + verticalOffset))
         refresh()
         return toolbar.frame
     }
 
     func setDocumentExporting(_ exporting: Bool) {
         documentExportInProgress = exporting
+        if exporting, !isDocument {
+            // Let macOS move the cursor while the capture is being exported.
+            showSystemArrow()
+        }
         for button in toolbarButtons where button.action != #selector(cancel) { button.isEnabled = !exporting }
         inkButton.isEnabled = !exporting
         refresh()
@@ -1949,11 +2004,11 @@ final class CaptureView: NSView {
         if let index = selectedMark, marks.indices.contains(index), let changed = marks[index].withInk(color), changed != marks[index] {
             let wasMosaic: Bool
             if case .mosaic = marks[index] { wasMosaic = true } else { wasMosaic = false }
-            undoMarks.append(snapshot)
+            undoMarks.append(.marks(marks))
             redoMarks.removeAll()
             marks[index] = changed
             resetScrollUndo()
-            background.clearSampleCache()
+            background.clearRenderCache()
             if wasMosaic, recognitionView != nil { rerunRecognitionForCurrentCapture() }
         }
         updateSwatches()
@@ -1970,10 +2025,8 @@ final class CaptureView: NSView {
 
     @objc private func pickInk(_ sender: NSButton) {
         cancelInkColorPick()
-        applyInk(Ink.allCases[sender.tag])
         showPalette = false
-        updateSwatches()
-        refresh()
+        applyInk(Ink.allCases[sender.tag])
     }
 
     private func configure(_ button: HoverButton, _ item: (symbol: String, label: UIKey), action: Selector) {
@@ -2021,12 +2074,18 @@ final class CaptureView: NSView {
             palette.isHidden = true
             mosaicOptions.isHidden = true
         }
-        for button in toolbarButtons {
+        for button in toolbarButtons where button !== scrollCaptureButton {
             if isCropping {
                 button.isEnabled = button === cropButton || button.action == #selector(cancel) || button.action == #selector(confirm)
             } else if !documentExportInProgress {
                 button.isEnabled = true
             }
+        }
+        if let scrollCaptureButton {
+            let windowSelectionHelp = windowImage == nil ? nil : strings(.scrollWindowSelection)
+            scrollCaptureButton.isEnabled = windowSelectionHelp == nil && !documentExportInProgress
+            scrollCaptureButton.toolTip = windowSelectionHelp ?? strings(.toolScrollCapture)
+            scrollCaptureButton.setAccessibilityHelp(windowSelectionHelp)
         }
         inkButton.isEnabled = !isCropping && !documentExportInProgress
         undoButton.isEnabled = !isCropping && !documentExportInProgress && (!undoMarks.isEmpty || isEditingText)
@@ -2107,7 +2166,7 @@ final class CaptureView: NSView {
         guard pickingInkColor else { return }
         pickingInkColor = false
         eyedropperPreview.isHidden = true
-        background.clearSampleCache()
+        background.clearRenderCache()
         updateModeHint()
     }
 
@@ -2137,10 +2196,10 @@ final class CaptureView: NSView {
     func applyCrop() {
         guard let cropRect, let original = cropBounds else { return }
         if cropRect != original {
-            undoMarks.append(snapshot)
+            undoMarks.append(.crop(original))
             redoMarks.removeAll()
             selection = cropRect
-            background.clearSampleCache()
+            background.clearRenderCache()
         }
         self.cropRect = nil
         cropBounds = nil
@@ -2194,7 +2253,7 @@ final class CaptureView: NSView {
             guard marks.indices.contains(editing.index), case .text(_, let oldOrigin, let oldInk, let size) = editing.original else { return }
             let replacement = Mark.text(value, oldOrigin, oldInk, size: size)
             if !nonempty || replacement != editing.original {
-                undoMarks.append(snapshot)
+                undoMarks.append(.marks(marks))
                 redoMarks.removeAll()
                 if nonempty { marks[editing.index] = replacement; selectedMark = editing.index }
                 else { marks.remove(at: editing.index); selectedMark = nil }
@@ -2256,7 +2315,7 @@ final class CaptureView: NSView {
     }
 
     private func addMark(_ mark: Mark) {
-        undoMarks.append(snapshot)
+        undoMarks.append(.marks(marks))
         marks.append(mark)
         redoMarks.removeAll()
         selectedMark = nil
@@ -2267,11 +2326,11 @@ final class CaptureView: NSView {
         guard drag == nil, !pickingCoverColor, !pickingInkColor, !documentExportInProgress,
               let index = selectedMark, marks.indices.contains(index) else { return false }
         let removed = marks[index]
-        undoMarks.append(snapshot)
+        undoMarks.append(.marks(marks))
         marks.remove(at: index)
         redoMarks.removeAll()
         selectedMark = nil
-        background.clearSampleCache()
+        background.clearRenderCache()
         refresh()
         if recognitionView != nil {
             syncRecognitionMarkup()
@@ -2280,31 +2339,33 @@ final class CaptureView: NSView {
         return true
     }
 
+    private func restore(_ edit: EditSnapshot) -> EditSnapshot {
+        let inverse: EditSnapshot
+        switch edit {
+        case .marks(let previous):
+            inverse = .marks(marks)
+            marks = previous
+        case .crop(let previous):
+            inverse = .crop(selection ?? background.frame)
+            selection = previous
+        }
+        selectedMark = nil
+        resetScrollUndo()
+        pickingCoverColor = hasPendingCover
+        return inverse
+    }
+
     @objc func undo() {
         guard !documentExportInProgress else { return }
         if isCropping { cancelCrop(); return }
         commitText()
-        if let prior = undoMarks.popLast() {
-            redoMarks.append(snapshot)
-            marks = prior.marks
-            selection = prior.selection
-            selectedMark = nil
-            resetScrollUndo()
-            pickingCoverColor = hasPendingCover
-        }
+        if let prior = undoMarks.popLast() { redoMarks.append(restore(prior)) }
         refresh()
     }
 
     @objc func redo() {
         guard !isCropping, !isEditingText, !documentExportInProgress else { return }
-        if let next = redoMarks.popLast() {
-            undoMarks.append(snapshot)
-            marks = next.marks
-            selection = next.selection
-            selectedMark = nil
-            resetScrollUndo()
-            pickingCoverColor = hasPendingCover
-        }
+        if let next = redoMarks.popLast() { undoMarks.append(restore(next)) }
         refresh()
     }
 
@@ -2316,7 +2377,7 @@ final class CaptureView: NSView {
 
     @objc func cancel() {
         if isCropping { cancelCrop(); return }
-        guard !exportCommitted else { return }
+        cancelWindowCapture()
         cancelExport()
         finish(.cancelled)
     }
@@ -2325,7 +2386,7 @@ final class CaptureView: NSView {
 
     @objc private func beginScrollCapture() {
         guard !pickingCoverColor, !pickingInkColor, drag == nil, windowCaptureTask == nil,
-              recognitionView == nil, let selection else { return }
+              recognitionView == nil, !documentExportInProgress, windowImage == nil, let selection else { return }
         guard selection.width >= 64, selection.height >= 96 else {
             report(strings(.scrollSelectionSmall))
             return
@@ -2342,7 +2403,7 @@ final class CaptureView: NSView {
         guard !pickingCoverColor else { updateModeHint(); return }
         guard drag == nil, windowCaptureTask == nil, recognitionView == nil, let selection else { return }
         commitText()
-        guard let image = background.render(selection: selection, marks: marks) else {
+        guard let image = background.render(selection: selection, marks: marks, cacheResult: true) else {
             report(strings(.renderError))
             return
         }
@@ -2376,7 +2437,6 @@ final class CaptureView: NSView {
             guard let self else { return }
             self.cancelInkColorPick()
             self.applyInk(ink)
-            self.syncRecognitionMarkup()
         }
         view.onRefresh = { [weak self] in self?.requestRecognitionRefresh() }
         view.onUndo = { [weak self] in self?.recognitionUndo() }
@@ -2415,18 +2475,19 @@ final class CaptureView: NSView {
         guard let view = recognitionView else { return }
         recognitionTask?.cancel()
         view.showLoading(preservingText: preservingText)
+        let recognize = recognizeText
         recognitionTask = Task { @MainActor [weak self, weak view] in
-            guard let self else { return }
+            guard !Task.isCancelled else { return }
             do {
-                let text = try await self.recognizeText(image)
-                guard !Task.isCancelled, let view, self.recognitionView === view else { return }
+                let text = try await recognize(image)
+                guard !Task.isCancelled, let self, let view, self.recognitionView === view else { return }
                 view.showResult(text, emptyMessage: self.strings(.ocrEmpty))
                 if let window = self.window { self.updatePointer(at: window.mouseLocationOutsideOfEventStream) }
             } catch {
-                guard !Task.isCancelled, let view, self.recognitionView === view else { return }
+                guard !Task.isCancelled, let self, let view, self.recognitionView === view else { return }
                 view.showError(self.strings(.ocrFailed), preservingText: preservingText)
             }
-            self.recognitionTask = nil
+            self?.recognitionTask = nil
         }
     }
 
@@ -2434,19 +2495,15 @@ final class CaptureView: NSView {
         recognitionRedraw?.cancel()
         recognitionRedraw = nil
         guard let view = recognitionView, let selection else { return }
-        let visibleMarks = marks.enumerated().compactMap { $0.offset == editingTextMark?.index ? nil : $0.element }
-        if let image = background.render(selection: selection, marks: visibleMarks, preview: preview) {
+        var visibleMarks = marks
+        if let index = editingTextMark?.index, visibleMarks.indices.contains(index) { visibleMarks.remove(at: index) }
+        if let image = background.render(selection: selection, marks: visibleMarks, preview: preview, cacheResult: true) {
             var points: [CGPoint] = []
             if let index = selectedMark, marks.indices.contains(index) {
                 switch marks[index] {
                 case .ellipse(let rect, _, _), .rectangle(let rect, _, _): points = Selection.Handle.allCases.map { $0.center(in: rect) }
                 case .arrow, .curvedArrow:
                     if let arrow = marks[index].arrowGeometry { points = [arrow.start, arrow.middle, arrow.end] }
-                case .mosaic:
-                    if let rect = marks[index].selectionBounds {
-                        points = [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
-                                  CGPoint(x: rect.maxX, y: rect.maxY), CGPoint(x: rect.minX, y: rect.maxY)]
-                    }
                 default:
                     if let rect = marks[index].selectionBounds {
                         points = [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
@@ -2551,7 +2608,7 @@ final class CaptureView: NSView {
         case .moveMark(let index, _, _, let before), .resizeArrow(let index, _, _, _, let before),
              .resizeMark(let index, _, _, _, let before):
             if before.indices.contains(index), marks.indices.contains(index), before[index] != marks[index] {
-                undoMarks.append(EditSnapshot(marks: before, selection: selection))
+                undoMarks.append(.marks(before))
                 redoMarks.removeAll()
                 if case .mosaic = marks[index] { refreshOCR = true }
             }
@@ -2607,13 +2664,8 @@ final class CaptureView: NSView {
 
     private func applyInkColor(at point: CGPoint) {
         guard let color = colorForEyedropper(at: point) else { return }
+        cancelInkColorPick()
         applyInk(.custom(color))
-        pickingInkColor = false
-        eyedropperPreview.isHidden = true
-        background.clearSampleCache()
-        updateSwatches()
-        syncRecognitionMarkup()
-        refresh()
         if let window { updatePointer(at: window.mouseLocationOutsideOfEventStream, force: true) }
     }
 
@@ -2633,12 +2685,12 @@ final class CaptureView: NSView {
               case .mosaic(let points, let diameter, _, _) = marks[index] else { return }
         // Pending stripes are excluded from both the preview and the chosen color.
         guard let color = colorForEyedropper(at: point) else { return }
-        undoMarks.append(snapshot)
+        undoMarks.append(.marks(marks))
         redoMarks.removeAll()
         marks[index] = .mosaic(points, diameter: diameter, style: .manual, color: color)
         pickingCoverColor = false
         eyedropperPreview.isHidden = true
-        background.clearSampleCache()
+        background.clearRenderCache()
         updateModeHint()
         mosaicOptions.setCanPickColor(true)
         if recognitionView != nil {
@@ -2662,7 +2714,7 @@ final class CaptureView: NSView {
         let refresh: () -> Void = { [weak self, weak view] in
             guard let self, let view, self.recognitionView === view,
                   !self.pickingCoverColor, self.drag == nil,
-                  let image = self.background.render(selection: selection, marks: self.marks) else { return }
+                  let image = self.background.render(selection: selection, marks: self.marks, cacheResult: true) else { return }
             self.runRecognition(image, preservingText: view.hasUserEdits)
         }
         guard view.hasUserEdits else { refresh(); return }
@@ -2675,7 +2727,7 @@ final class CaptureView: NSView {
         recognitionTask?.cancel()
         recognitionTask = nil
         if recognitionView?.preserveEditedTextForChangedImage(isDrawing: false) == true { return }
-        guard let selection, let image = background.render(selection: selection, marks: marks) else {
+        guard let selection, let image = background.render(selection: selection, marks: marks, cacheResult: true) else {
             recognitionView?.showError(strings(.renderError))
             return
         }
@@ -2710,6 +2762,7 @@ final class CaptureView: NSView {
         recognitionTask = nil
         recognitionView?.removeFromSuperview()
         recognitionView = nil
+        background.clearRenderCache()
         recognitionMosaicChanging = false
         window?.makeFirstResponder(self)
         refresh()
@@ -2727,25 +2780,37 @@ final class CaptureView: NSView {
     }
 
     func export(_ destination: Destination) {
-        guard drag == nil, windowCaptureTask == nil, !documentExportInProgress, let selection else { return }
+        guard drag == nil, !isExporting else { return }
+        if windowCaptureTask != nil {
+            // A quick Return and a double-click can both beat the window snapshot.
+            if destination == .clipboard {
+                copyWhenWindowReady = true
+                showSystemArrow()
+            }
+            return
+        }
+        guard let selection else { return }
         guard !pickingCoverColor else { updateModeHint(); NSSound.beep(); return }
         commitText()
-        refresh()
+        if onDocumentExport != nil { refresh() }
+        else { setDocumentExporting(true) }
         guard let image = background.render(selection: selection, marks: marks) else {
             report(strings(.renderError))
+            if documentExportInProgress { recoverFromExportFailure() }
             return
         }
         if let onDocumentExport {
             onDocumentExport(destination, image)
             return
         }
-        setDocumentExporting(true)
         let saveOverride = saveDownload
         exportTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try PreparedCaptureExport.make(image: image, destination: destination, saveOverride: saveOverride) }
             }.value
             guard !Task.isCancelled, let self else { return }
+            self.exportTask = nil
             switch result {
             case .failure(let error):
                 if error as? PreparedCaptureExport.Failure == .download {
@@ -2754,31 +2819,34 @@ final class CaptureView: NSView {
                     self.report(self.strings(.renderError))
                 }
             case .success(let prepared):
-                await self.completeExport(destination, prepared: prepared)
+                if self.completeExport(destination, prepared: prepared) { return }
             }
-            self.exportTask = nil
-            self.setDocumentExporting(false)
+            self.recoverFromExportFailure()
         }
     }
 
-    private func completeExport(_ destination: Destination, prepared: PreparedCaptureExport.Result) async {
+    private func recoverFromExportFailure() {
+        setDocumentExporting(false)
+        if let window, window.isKeyWindow, window.isVisible {
+            updatePointer(at: window.mouseLocationOutsideOfEventStream, force: true)
+        }
+    }
+
+    private func completeExport(_ destination: Destination, prepared: PreparedCaptureExport.Result) -> Bool {
         switch destination {
         case .clipboard:
             guard ClipboardImage.write(png: prepared.png, tiff: prepared.tiff, to: pasteboard) else {
                 report(strings(.clipboardError))
-                return
+                return false
             }
         case .downloads:
             do { try prepared.download?.commit() }
             catch {
                 reportDownloadFailure()
-                return
+                return false
             }
         }
-        exportCommitted = true
-        await recordCapture?(prepared.png)
-        exportCommitted = false
-        guard !Task.isCancelled else { return }
+        recordCapture?(prepared.png)
         let confirmationFrame: CGRect?
         if destination == .downloads {
             if let recognitionView {
@@ -2789,8 +2857,10 @@ final class CaptureView: NSView {
         } else {
             confirmationFrame = nil
         }
+        setDocumentExporting(false)
         finish(.exported)
         if let confirmationFrame { SaveConfirmation.show(at: confirmationFrame) }
+        return true
     }
 
     private func reportDownloadFailure() {

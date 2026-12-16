@@ -92,7 +92,7 @@ struct ScrollAlignment {
             let samePosition = cost(previous, current, patch, shift: 0)
             if samePosition <= max(30, patch.contrast / 14) {
                 stationary += 1
-            } else if let shift = bestShift(previous, current, patch, maximumShift: maximumShift) {
+            } else if let shift = bestShift(previous, current, patch, maximumShift: maximumShift, hint: hits.last?.shift) {
                 hits.append(Hit(patch: patch, shift: shift))
             }
         }
@@ -158,24 +158,31 @@ struct ScrollAlignment {
     }
 
     private static func bestShift(_ previous: Frame, _ current: Frame, _ patch: Patch,
-                                  maximumShift: Int) -> Int? {
+                                  maximumShift: Int, hint: Int?) -> Int? {
         let lower = max(-maximumShift, radius - patch.row)
         let upper = min(maximumShift, previous.height - radius - 1 - patch.row)
         let ceiling = max(115, patch.contrast * 2 / 5)
+        // Adjacent patches often move together. A known score can tighten the
+        // cutoff, but every shift within the ambiguity margin must still compete.
+        let minimumGap = max(21, patch.contrast / 15)
+        var cutoff = ceiling
+        if let hint, (lower...upper).contains(hint) {
+            cutoff = min(cutoff, cost(previous, current, patch, shift: hint, cutoff: ceiling) + minimumGap - 1)
+        }
         var costs: [Int] = []
         costs.reserveCapacity(upper - lower + 1)
         var best = ceiling + 1
         var position = 0
         for shift in lower...upper {
-            let error = cost(previous, current, patch, shift: shift, cutoff: ceiling)
+            let error = cost(previous, current, patch, shift: shift, cutoff: cutoff)
             costs.append(error)
             if error < best {
                 best = error
                 position = shift
+                cutoff = min(cutoff, best + minimumGap - 1)
             }
         }
         guard position != 0, best <= ceiling else { return nil }
-        let minimumGap = max(21, patch.contrast / 15)
         for (index, error) in costs.enumerated()
         where abs(index + lower - position) > 2 && error < best + minimumGap {
             return nil

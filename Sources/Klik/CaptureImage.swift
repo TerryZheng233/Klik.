@@ -268,7 +268,29 @@ enum Mark: Equatable {
         }
     }
 
-    func draw(in context: CGContext, background: CaptureImage, isPreview: Bool = false) {
+    fileprivate var isCover: Bool {
+        guard case .mosaic(_, _, let style, _) = self else { return false }
+        return style == .manual || style == .solid
+    }
+
+    fileprivate var usesFilter: Bool {
+        guard case .mosaic(_, _, let style, _) = self else { return false }
+        return style == .pixel || style == .brush
+    }
+
+    fileprivate var mosaicPath: CGPath? {
+        guard case .mosaic(let points, let diameter, _, _) = self, let start = points.first else { return nil }
+        if points.count == 1 {
+            let rect = CGRect(x: start.x - diameter / 2, y: start.y - diameter / 2, width: diameter, height: diameter)
+            return CGPath(ellipseIn: rect, transform: nil)
+        }
+        let path = CGMutablePath()
+        path.addLines(between: points)
+        return path.copy(strokingWithWidth: diameter, lineCap: .round, lineJoin: .round, miterLimit: 1)
+    }
+
+    fileprivate func draw(in context: CGContext, background: CaptureImage, filterSource: CaptureImage.FilterSource?,
+                          isPreview: Bool = false) {
         context.saveGState()
         defer { context.restoreGState() }
         let path = CGMutablePath()
@@ -316,26 +338,27 @@ enum Mark: Equatable {
             (value as NSString).draw(at: origin, withAttributes: MarkupTextStyle.attributes(ink: color, size: fontSize))
             return
         case .mosaic(let points, let diameter, let style, let color):
-            guard let start = points.first else { return }
-            if style == .brush {
-                background.drawBrush(points, diameter: diameter, in: context, cache: !isPreview)
+            if usesFilter, let clip = filterSource?.uncovered {
+                context.addPath(clip)
+                context.clip()
+            }
+            if style == .brush, let filterSource {
+                filterSource.image.drawBrush(points, diameter: diameter, in: context, cache: !isPreview)
                 return
             }
-            if points.count == 1 {
-                context.addEllipse(in: CGRect(x: start.x - diameter / 2, y: start.y - diameter / 2,
-                                              width: diameter, height: diameter))
-            } else {
-                path.addLines(between: points)
-                context.addPath(path.copy(strokingWithWidth: diameter,
-                                          lineCap: .round, lineJoin: .round, miterLimit: 1))
-            }
+            guard let mosaicPath else { return }
+            context.addPath(mosaicPath)
             context.clip()
             switch style {
-            case .pixel:
-                context.interpolationQuality = .none
-                background.drawMosaic(in: context)
-            case .brush:
-                break  // Already drawn using a raster mask.
+            case .pixel, .brush:
+                if let filterSource {
+                    context.interpolationQuality = .none
+                    filterSource.image.drawMosaic(in: context)
+                } else {
+                    // Never fall back to sampling the unprotected screenshot.
+                    context.setFillColor(CGColor(gray: 0, alpha: 1))
+                    context.fill(background.frame)
+                }
             case .manual:
                 context.setFillColor(color.cgColor)
                 context.fill(background.frame)
@@ -406,6 +429,11 @@ private final class BrushMask {
 }
 
 final class CaptureImage {
+    fileprivate struct FilterSource {
+        let image: CaptureImage
+        let uncovered: CGPath?
+    }
+
     let image: CGImage
     let size: CGSize
     let origin: CGPoint
@@ -416,13 +444,15 @@ final class CaptureImage {
         cache.totalCostLimit = 16 * 1024 * 1024
         return cache
     }()
-    private var sampleCache: (selection: CGRect, marks: [Mark], image: CGImage)?
-    func clearSampleCache() { sampleCache = nil }
+    private var renderCache: (selection: CGRect, marks: [Mark], image: CGImage)?
+    private var filterCache: (pixels: CGRect, covers: [Mark], source: FilterSource)?
+    func clearRenderCache() { renderCache = nil }
+    private static let filterContext = CIContext(options: [.cacheIntermediates: false])
     private lazy var blurred: CGImage? = {
         let source = CIImage(cgImage: image)
         let scale = CGFloat(image.width) / max(1, size.width)
         let filtered = source.clampedToExtent().applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 10 * scale])
-        return CIContext(options: nil).createCGImage(filtered, from: source.extent)
+        return Self.filterContext.createCGImage(filtered, from: source.extent)
     }()
     private lazy var pixelated: CGImage? = {
         // One sample per roughly 14 points. Upscaling with nearest neighbour gives visible blocks.
@@ -443,7 +473,7 @@ final class CaptureImage {
         drawTopDown(image, in: context)
     }
 
-    func drawMosaic(in context: CGContext) {
+    fileprivate func drawMosaic(in context: CGContext) {
         if let pixelated {
             drawTopDown(pixelated, in: context)
         } else {
@@ -596,14 +626,7 @@ final class CaptureImage {
     // Sample what is actually visible in the selection, including completed annotations.
     func visibleColor(at point: CGPoint, selection: CGRect, marks: [Mark]) -> CoverColor? {
         guard selection.contains(point) else { return color(at: point) }
-        let rendered: CGImage
-        if let cache = sampleCache, cache.selection == selection, cache.marks == marks {
-            rendered = cache.image
-        } else {
-            guard let image = render(selection: selection, marks: marks) else { return nil }
-            sampleCache = (selection, marks, image)
-            rendered = image
-        }
+        guard let rendered = render(selection: selection, marks: marks, cacheResult: true) else { return nil }
         let pixelRect = pixelRect(for: selection)
         let x = Int(floor((point.x - origin.x) * scaleX - pixelRect.minX))
         let y = Int(floor((point.y - origin.y) * scaleY - pixelRect.minY))
@@ -631,7 +654,59 @@ final class CaptureImage {
         context.restoreGState()
     }
 
-    func render(selection: CGRect, marks: [Mark], preview: Mark? = nil) -> CGImage? {
+    // Clipping a filtered image only limits where it is painted. Crop and flatten
+    // all opaque covers BEFORE filtering so a kernel cannot read hidden pixels,
+    // including when a cover was added after the filter stroke.
+    private func filterSource(selection: CGRect, marks: [Mark], preview: Mark?) -> FilterSource? {
+        let pixels = pixelRect(for: selection)
+        guard !pixels.isEmpty else { return nil }
+        var covers = marks.filter(\.isCover)
+        if let preview, preview.isCover { covers.append(preview) }
+        if let cache = filterCache, cache.pixels == pixels, cache.covers == covers { return cache.source }
+        filterCache = nil
+        if covers.isEmpty, pixels == pixelBounds { return FilterSource(image: self, uncovered: nil) }
+        let aligned = self.selection(for: pixels)
+        // Covers are opaque vector marks and never request another filter source.
+        guard let protected = composite(selection: aligned, marks: covers, preview: nil) else { return nil }
+        // Also keep the colour of a cover exact. A later brush may sample the
+        // protected image, but must not wash lighter pixels back over the cover.
+        var uncovered: CGPath?
+        for cover in covers {
+            guard let path = cover.mosaicPath else { continue }
+            let area = uncovered ?? CGPath(rect: aligned, transform: nil)
+            uncovered = area.subtracting(path, using: .winding)
+        }
+        let source = FilterSource(image: CaptureImage(image: protected, size: aligned.size, origin: aligned.origin),
+                                  uncovered: uncovered)
+        filterCache = (pixels, covers, source)
+        return source
+    }
+
+    func drawMarks(in context: CGContext, selection: CGRect, marks: [Mark], preview: Mark? = nil,
+                   excluding index: Int? = nil, previewOnly: Bool = false) {
+        let needsFilter = preview?.usesFilter == true || (!previewOnly && marks.contains(where: \.usesFilter))
+        let source = needsFilter ? filterSource(selection: selection, marks: marks, preview: preview) : nil
+        if !previewOnly {
+            for (i, mark) in marks.enumerated() where i != index {
+                mark.draw(in: context, background: self, filterSource: source)
+            }
+        }
+        preview?.draw(in: context, background: self, filterSource: source, isPreview: true)
+    }
+
+    func render(selection: CGRect, marks: [Mark], preview: Mark? = nil, cacheResult: Bool = false) -> CGImage? {
+        // The eyedropper, OCR preview, Vision and export can share one committed
+        // image. A stroke in progress must never become a cached export.
+        if preview == nil, let cache = renderCache, cache.selection == selection, cache.marks == marks {
+            return cache.image
+        }
+        renderCache = nil
+        guard let result = composite(selection: selection, marks: marks, preview: preview) else { return nil }
+        if cacheResult, preview == nil { renderCache = (selection, marks, result) }
+        return result
+    }
+
+    private func composite(selection: CGRect, marks: [Mark], preview: Mark?) -> CGImage? {
         let pixels = pixelRect(for: selection)
         guard !pixels.isEmpty, let crop = image.cropping(to: pixels) else { return nil }
         // Unmarked captures can keep the source pixels and colour profile as-is.
@@ -645,10 +720,7 @@ final class CaptureImage {
         context.clip(to: selection)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-        for mark in marks {
-            mark.draw(in: context, background: self)
-        }
-        preview?.draw(in: context, background: self, isPreview: true)
+        drawMarks(in: context, selection: selection, marks: marks, preview: preview)
         NSGraphicsContext.restoreGraphicsState()
         return context.makeImage()
     }

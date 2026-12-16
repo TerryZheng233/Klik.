@@ -42,7 +42,14 @@ final class ScrollCapturePreview: NSPanel {
                                                  identifier: "scrollPreviewSurface")
 
         let inset: CGFloat = 16
-        let footerHeight: CGFloat = 54
+        dimensions.stringValue = strings(.scrollDimensions, image.width, image.height)
+        dimensions.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        sizeHint.stringValue = strings(.scrollSizeHint)
+        sizeHint.font = .systemFont(ofSize: 11)
+        let inlineWidth = size.width - 2 * inset - CaptureView.documentToolbarWidth - 18
+        let stacksFooter = inlineWidth < max(dimensions.intrinsicContentSize.width, sizeHint.intrinsicContentSize.width)
+        let toolbarOffset: CGFloat = stacksFooter ? 44 : 0
+        let footerHeight = 54 + toolbarOffset
         let imageFrame = CGRect(x: inset, y: inset + footerHeight,
                                 width: size.width - 2 * inset, height: size.height - footerHeight - 2 * inset)
         let imageWell = NSView(frame: imageFrame)
@@ -86,20 +93,17 @@ final class ScrollCapturePreview: NSPanel {
         imageWell.addSubview(scroll)
         initialFirstResponder = canvas
 
-        let toolbar = canvas.pinDocumentToolbar(to: root, inset: inset)
-        let labelWidth = max(1, toolbar.minX - inset - 18)
-        dimensions.stringValue = strings(.scrollDimensions, image.width, image.height)
+        let toolbar = canvas.pinDocumentToolbar(to: root, inset: inset, verticalOffset: toolbarOffset)
+        let labelWidth = stacksFooter ? size.width - 2 * inset : max(1, toolbar.minX - inset - 18)
+        let labelMidY = toolbar.midY - toolbarOffset
         dimensions.textColor = KlikTheme.overlayMuted
-        dimensions.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        dimensions.frame = CGRect(x: inset, y: toolbar.midY + 1, width: labelWidth, height: 16)
+        dimensions.frame = CGRect(x: inset, y: labelMidY + 1, width: labelWidth, height: 16)
         root.addSubview(dimensions)
         sizeHint.identifier = NSUserInterfaceItemIdentifier("scrollPreviewSizeHint")
-        sizeHint.stringValue = strings(.scrollSizeHint)
         sizeHint.textColor = KlikTheme.overlayMuted
-        sizeHint.font = .systemFont(ofSize: 11)
         sizeHint.lineBreakMode = .byTruncatingTail
         sizeHint.toolTip = strings(.scrollSizeHint)
-        sizeHint.frame = CGRect(x: inset, y: toolbar.midY - 15, width: labelWidth, height: 16)
+        sizeHint.frame = CGRect(x: inset, y: labelMidY - 15, width: labelWidth, height: 16)
         root.addSubview(sizeHint)
         status.font = .systemFont(ofSize: 11)
         status.textColor = KlikTheme.overlayMuted
@@ -110,7 +114,7 @@ final class ScrollCapturePreview: NSPanel {
         if let message { showStatus(strings(message)) }
     }
 
-    func present() {
+    func present(replacing previous: NSPanel? = nil) {
         let duration = KlikTheme.transitionDuration
         alphaValue = duration > 0 ? 0 : 1
         orderFrontRegardless()
@@ -120,7 +124,12 @@ final class ScrollCapturePreview: NSPanel {
                 context.duration = duration
                 context.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 animator().alphaValue = 1
+                previous?.animator().alphaValue = 0
+            } completionHandler: {
+                previous?.orderOut(nil)
             }
+        } else {
+            previous?.orderOut(nil)
         }
     }
 

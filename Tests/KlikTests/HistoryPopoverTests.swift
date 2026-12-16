@@ -9,13 +9,16 @@ final class HistoryPopoverTests: XCTestCase {
             let (first, second) = try historyRows(in: popover)
             let firstCopy = try button("copyHistory:", in: first)
             let firstDelete = try button("deleteHistory:", in: first)
+            let firstSave = try button("saveHistory:", in: first)
             let secondCopy = try button("copyHistory:", in: second)
             let secondDelete = try button("deleteHistory:", in: second)
+            let secondSave = try button("saveHistory:", in: second)
             let firstDate = try timestamp(in: first)
             let secondDate = try timestamp(in: second)
             let firstDateText = firstDate.stringValue
-            XCTAssertTrue(firstCopy.isHiddenOrHasHiddenAncestor)
-            XCTAssertTrue(secondCopy.isHiddenOrHasHiddenAncestor)
+            for action in [firstCopy, firstSave, firstDelete, secondCopy, secondSave, secondDelete] {
+                XCTAssertTrue(action.isHiddenOrHasHiddenAncestor)
+            }
             XCTAssertFalse(firstDate.isHiddenOrHasHiddenAncestor)
             XCTAssertFalse(secondDate.isHiddenOrHasHiddenAncestor)
             XCTAssertEqual(firstDate.alignment, .right)
@@ -23,6 +26,7 @@ final class HistoryPopoverTests: XCTestCase {
             let scroll = try XCTUnwrap(first.enclosingScrollView)
             scroll.mouseMoved(with: try hoverEvent(over: first))
             XCTAssertFalse(firstCopy.isHiddenOrHasHiddenAncestor)
+            XCTAssertFalse(firstSave.isHiddenOrHasHiddenAncestor)
             XCTAssertFalse(firstDelete.isHiddenOrHasHiddenAncestor)
             XCTAssertTrue(secondCopy.isHiddenOrHasHiddenAncestor)
             XCTAssertTrue(firstDate.isHiddenOrHasHiddenAncestor)
@@ -31,7 +35,9 @@ final class HistoryPopoverTests: XCTestCase {
 
             scroll.mouseMoved(with: try hoverEvent(over: second))
             XCTAssertTrue(firstCopy.isHiddenOrHasHiddenAncestor)
+            XCTAssertTrue(firstSave.isHiddenOrHasHiddenAncestor)
             XCTAssertFalse(secondCopy.isHiddenOrHasHiddenAncestor)
+            XCTAssertFalse(secondSave.isHiddenOrHasHiddenAncestor)
             XCTAssertFalse(firstDate.isHiddenOrHasHiddenAncestor)
             XCTAssertEqual(firstDate.stringValue, firstDateText)
             XCTAssertTrue(secondDate.isHiddenOrHasHiddenAncestor)
@@ -39,8 +45,10 @@ final class HistoryPopoverTests: XCTestCase {
             content.layoutSubtreeIfNeeded()
             let copyFrame = secondCopy.convert(secondCopy.bounds, to: content)
             let deleteFrame = secondDelete.convert(secondDelete.bounds, to: content)
+            let saveFrame = secondSave.convert(secondSave.bounds, to: content)
             XCTAssertGreaterThan(copyFrame.width, 0)
-            XCTAssertLessThan(copyFrame.maxX, deleteFrame.minX)
+            XCTAssertLessThan(copyFrame.maxX, saveFrame.minX)
+            XCTAssertLessThan(saveFrame.maxX, deleteFrame.minX)
             XCTAssertEqual(deleteFrame.maxX, second.convert(second.bounds, to: content).maxX, accuracy: 0.5)
             let dateFrame = secondDate.convert(secondDate.bounds, to: content)
             XCTAssertGreaterThanOrEqual(secondDate.bounds.width, secondDate.intrinsicContentSize.width)
@@ -60,6 +68,97 @@ final class HistoryPopoverTests: XCTestCase {
     }
 
     @MainActor
+    func testHistoryCopyFinishesAfterClosingPopover() async throws {
+        try await withHistoryPopover { popover, history, pasteboard in
+            let (first, _) = try historyRows(in: popover)
+            let copy = try button("copyHistory:", in: first)
+            try XCTUnwrap(first.enclosingScrollView).mouseMoved(with: hoverEvent(over: first))
+            let expected = try Data(contentsOf: XCTUnwrap(history.entries().first))
+            XCTAssertTrue(pasteboard.setString("previous", forType: .string))
+            copy.performClick(nil)
+            // Close in the same turn, before the background read can publish its result.
+            popover.close()
+            XCTAssertFalse(popover.isShown)
+            for _ in 0..<100 where pasteboard.availableType(from: [.png]) == nil {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(pasteboard.data(forType: .png), expected)
+            XCTAssertNotNil(pasteboard.data(forType: .tiff))
+        }
+    }
+
+    @MainActor
+    func testHistoryCopyYieldsToNewerClipboardActions() async throws {
+        try await withHistoryPopover { popover, history, pasteboard in
+            let delegate = try XCTUnwrap(popover.delegate as? AppDelegate)
+            let (first, second) = try historyRows(in: popover)
+            let scroll = try XCTUnwrap(first.enclosingScrollView)
+            @MainActor func clickCopy(_ row: NSView) throws {
+                scroll.mouseMoved(with: try hoverEvent(over: row))
+                try button("copyHistory:", in: row).performClick(nil)
+            }
+            @MainActor func waitForCopy() async throws {
+                for _ in 0..<100 where delegate.isCopyingHistory {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                XCTAssertFalse(delegate.isCopyingHistory)
+            }
+
+            try clickCopy(first)
+            pasteboard.clearContents()
+            XCTAssertTrue(pasteboard.setString("newer text", forType: .string))
+            try await waitForCopy()
+            XCTAssertEqual(pasteboard.string(forType: .string), "newer text")
+            XCTAssertTrue(popover.isShown)
+
+            try clickCopy(first)
+            try clickCopy(second)
+            try await waitForCopy()
+            XCTAssertEqual(pasteboard.data(forType: .png), try Data(contentsOf: XCTUnwrap(history.entries().last)))
+            XCTAssertFalse(popover.isShown)
+        }
+    }
+
+    @MainActor
+    func testSavingFromListAndPreviewWritesOriginalPNGsToChosenFolder() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let suite = "Klik.HistorySave.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let location = ScreenshotLocation(defaults: defaults)
+        try location.select(folder)
+
+        try await withHistoryPopover(historySaveLocation: location) { popover, history, pasteboard in
+            let (first, second) = try historyRows(in: popover)
+            let entries = try history.entries()
+            let expected = try entries.map { try Data(contentsOf: $0) }
+            pasteboard.setString("unchanged", forType: .string)
+            let listSave = try button("saveHistory:", in: first)
+            try XCTUnwrap(first.enclosingScrollView).mouseMoved(with: hoverEvent(over: first))
+            XCTAssertFalse(listSave.isHiddenOrHasHiddenAncestor)
+            listSave.performClick(nil)
+            for _ in 0..<100 where !listSave.isEnabled { try await Task.sleep(for: .milliseconds(10)) }
+
+            try button("showHistoryPreview:", in: second).performClick(nil)
+            let preview = try XCTUnwrap(popover.contentViewController?.view)
+            let previewSave = try button("saveHistory:", in: preview)
+            XCTAssertFalse(previewSave.isHiddenOrHasHiddenAncestor)
+            XCTAssertEqual(previewSave.imagePosition, .imageOnly)
+            previewSave.performClick(nil)
+            for _ in 0..<100 where !previewSave.isEnabled { try await Task.sleep(for: .milliseconds(10)) }
+
+            let outputs = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            XCTAssertEqual(outputs.count, 2)
+            XCTAssertTrue(outputs.allSatisfy { $0.pathExtension == "png" })
+            XCTAssertEqual(Set(try outputs.map { try Data(contentsOf: $0) }), Set(expected))
+            XCTAssertEqual(pasteboard.string(forType: .string), "unchanged")
+            XCTAssertEqual(try history.entries(), entries)
+        }
+    }
+
+    @MainActor
     func testScrollingUpdatesTheHoveredRowUnderAStationaryPointer() async throws {
         try await withHistoryPopover(count: 8) { popover, _, _ in
             let content = try XCTUnwrap(popover.contentViewController?.view)
@@ -73,10 +172,12 @@ final class HistoryPopoverTests: XCTestCase {
             @MainActor func visibleActions() throws -> [Int] {
                 try rows.indices.filter { index in
                     let copy = try button("copyHistory:", in: rows[index])
+                    let save = try button("saveHistory:", in: rows[index])
                     let delete = try button("deleteHistory:", in: rows[index])
                     let date = try timestamp(in: rows[index])
                     let hovered = !copy.isHiddenOrHasHiddenAncestor
                     XCTAssertEqual(date.isHiddenOrHasHiddenAncestor, hovered)
+                    XCTAssertEqual(save.isHiddenOrHasHiddenAncestor, !hovered)
                     XCTAssertEqual(delete.isHiddenOrHasHiddenAncestor, !hovered)
                     return hovered
                 }
@@ -112,7 +213,13 @@ final class HistoryPopoverTests: XCTestCase {
             try button("showHistoryPreview:", in: first).performClick(nil)
             content = try XCTUnwrap(popover.contentViewController?.view)
             let previewCopy = try button("copyHistory:", in: content)
+            let previewSave = try button("saveHistory:", in: content)
             let previewDelete = try button("deleteHistory:", in: content)
+            content.layoutSubtreeIfNeeded()
+            XCTAssertLessThan(previewCopy.frame.maxX, previewSave.frame.minX)
+            XCTAssertLessThan(previewSave.frame.maxX, previewDelete.frame.minX)
+            XCTAssertFalse(previewCopy.isHiddenOrHasHiddenAncestor)
+            XCTAssertFalse(previewSave.isHiddenOrHasHiddenAncestor)
             XCTAssertEqual(try XCTUnwrap(previewCopy.image?.tiffRepresentation),
                            try XCTUnwrap(listCopy.image?.tiffRepresentation))
             XCTAssertEqual(try XCTUnwrap(previewDelete.image?.tiffRepresentation),
@@ -144,8 +251,28 @@ final class HistoryPopoverTests: XCTestCase {
     }
 
     @MainActor
+    func testReturningFromHistoryPreviewRestoresTheListPosition() async throws {
+        try await withHistoryPopover(count: 9) { popover, _, _ in
+            let list = try XCTUnwrap(popover.contentViewController?.view)
+            let scroll = try XCTUnwrap(list.subviews.compactMap { $0 as? NSScrollView }.first)
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: 156))
+            let before = scroll.contentView.bounds.minY
+            XCTAssertGreaterThan(before, 0)
+            let rows = try XCTUnwrap(scroll.documentView).subviews
+            try button("showHistoryPreview:", in: rows[6]).performClick(nil)
+            let preview = try XCTUnwrap(popover.contentViewController?.view)
+            XCTAssertFalse(preview === list)
+            try button("backToHistory", in: preview).performClick(nil)
+            let restored = try XCTUnwrap(popover.contentViewController?.view)
+            let scrollAfter = try XCTUnwrap(restored.subviews.compactMap { $0 as? NSScrollView }.first)
+            XCTAssertEqual(scrollAfter.contentView.bounds.minY, before, accuracy: 0.5)
+        }
+    }
+
+    @MainActor
     private func withHistoryPopover(
         count: Int = 2,
+        historySaveLocation: ScreenshotLocation = ScreenshotLocation(),
         _ check: (NSPopover, CaptureHistory, NSPasteboard) async throws -> Void
     ) async throws {
         _ = NSApplication.shared
@@ -161,7 +288,7 @@ final class HistoryPopoverTests: XCTestCase {
         }
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
-        let delegate = AppDelegate(history: history, historyPasteboard: pasteboard)
+        let delegate = AppDelegate(history: history, historyPasteboard: pasteboard, historySaveLocation: historySaveLocation)
         let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 100, height: 40),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -169,9 +296,10 @@ final class HistoryPopoverTests: XCTestCase {
         window.orderFront(nil)
         let popover = delegate.showStatusPopover(relativeTo: anchor)
         defer {
-            popover.close()
-            delegate.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
-            window.close()
+            withExtendedLifetime(delegate) {
+                popover.close()
+                window.close()
+            }
         }
         XCTAssertTrue(popover.isShown)
         try await check(popover, history, pasteboard)

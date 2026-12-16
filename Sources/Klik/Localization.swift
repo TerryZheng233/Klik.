@@ -123,6 +123,7 @@ enum UIKey: String, CaseIterable {
     case toolScrollCapture
     case scrollSelectionSmall
     case scrollSelectionMarked
+    case scrollWindowSelection
     case scrollStarting
     case scrollReady
     case scrollProgress

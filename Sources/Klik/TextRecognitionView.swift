@@ -44,7 +44,7 @@ struct RecognitionLayout {
     }
 }
 
-final class TextRecognitionView: NSView {
+final class TextRecognitionView: NSView, NSTextViewDelegate {
     private let card = NSVisualEffectView()
     private let imageCard: RecognitionImageView
     private let imageSize: CGSize
@@ -59,6 +59,7 @@ final class TextRecognitionView: NSView {
     private let colorButton = HoverButton()
     private let mosaicOptions: MosaicOptions
     private var activeTool: Tool?
+    private var displayedInk: Ink?
     var onMosaicStyle: ((MosaicStyle) -> Void)?
     var onPickCoverColor: (() -> Void)?
     private let palette = NSVisualEffectView()
@@ -130,6 +131,7 @@ final class TextRecognitionView: NSView {
         textView.autoresizingMask = [.width]
         textView.textContainer?.widthTracksTextView = true
         textView.identifier = NSUserInterfaceItemIdentifier("ocrText")
+        textView.delegate = self
         scrollView.documentView = textView
         card.addSubview(scrollView)
         configureIcon(saveButton, symbol: "download", fallback: "arrow.down.to.line", label: strings(.ocrSaveImage))
@@ -233,18 +235,23 @@ final class TextRecognitionView: NSView {
     }
 
     func setMarkupState(tool: Tool?, ink: Ink, canUndo: Bool, canRedo: Bool) {
-        activeTool = tool
-        for (index, button) in markupButtons.enumerated() {
-            (button as? HoverButton)?.toolSelected = Tool.allCases[index] == tool
+        if activeTool != tool {
+            activeTool = tool
+            for (index, button) in markupButtons.enumerated() {
+                (button as? HoverButton)?.toolSelected = Tool.allCases[index] == tool
+            }
         }
-        colorButton.image = MarkupToolbarLayout.swatch(ink)
-        for (color, button) in paletteButtons {
-            button.image = MarkupToolbarLayout.swatch(color, selected: color == ink)
+        if displayedInk != ink {
+            displayedInk = ink
+            colorButton.image = MarkupToolbarLayout.swatch(ink)
+            for (color, button) in paletteButtons {
+                button.image = MarkupToolbarLayout.swatch(color, selected: color == ink)
+            }
+            colorButton.toolTip = strings(.inkPicker, strings(ink.label))
+            colorButton.setAccessibilityLabel(colorButton.toolTip)
         }
-        colorButton.toolTip = strings(.inkPicker, strings(ink.label))
-        colorButton.setAccessibilityLabel(colorButton.toolTip)
-        markupUndo.isEnabled = canUndo
-        markupRedo.isEnabled = canRedo
+        if markupUndo.isEnabled != canUndo { markupUndo.isEnabled = canUndo }
+        if markupRedo.isEnabled != canRedo { markupRedo.isEnabled = canRedo }
     }
 
     private func buildMarkupToolbar() {
@@ -440,6 +447,19 @@ final class TextRecognitionView: NSView {
         return editedTextNeedsReview || textView.string != recognizedText
     }
 
+    func textDidChange(_ notification: Notification) {
+        updateCopyButton()
+    }
+
+    private func setEditorEnabled(_ enabled: Bool) {
+        textView.isEditable = enabled
+        updateCopyButton()
+    }
+
+    private func updateCopyButton() {
+        copyButton.isEnabled = textView.isEditable && !textView.string.isEmpty
+    }
+
     func preserveEditedTextForChangedImage(isDrawing: Bool) -> Bool {
         guard hasUserEdits else { return false }
         editedTextNeedsReview = true
@@ -447,11 +467,8 @@ final class TextRecognitionView: NSView {
         statusLabel.stringValue = strings(.ocrEditedImageChanged)
         statusLabel.toolTip = statusLabel.stringValue
         statusLabel.isHidden = false
-        if !isDrawing {
-            textView.isEditable = true
-            refreshButton.isEnabled = true
-        }
-        copyButton.isEnabled = !isDrawing && !textView.string.isEmpty
+        setEditorEnabled(!isDrawing)
+        refreshButton.isEnabled = !isDrawing
         layoutControls()
         return true
     }
@@ -460,8 +477,7 @@ final class TextRecognitionView: NSView {
         recognizedText = text
         editedTextNeedsReview = false
         textView.string = text
-        textView.isEditable = !text.isEmpty
-        copyButton.isEnabled = !text.isEmpty
+        setEditorEnabled(!text.isEmpty)
         refreshButton.isEnabled = true
         statusLabel.textColor = KlikTheme.overlayMuted
         statusLabel.toolTip = nil
@@ -475,8 +491,7 @@ final class TextRecognitionView: NSView {
             recognizedText = nil
             textView.string = ""
         }
-        textView.isEditable = false
-        copyButton.isEnabled = false
+        setEditorEnabled(false)
         refreshButton.isEnabled = false
         statusLabel.textColor = KlikTheme.overlayMuted
         statusLabel.toolTip = nil
@@ -491,8 +506,7 @@ final class TextRecognitionView: NSView {
         statusLabel.stringValue = message
         statusLabel.isHidden = false
         if !preservingText { textView.string = "" }
-        textView.isEditable = preservingText
-        copyButton.isEnabled = preservingText && !textView.string.isEmpty
+        setEditorEnabled(preservingText)
         refreshButton.isEnabled = true
         layoutControls()
     }

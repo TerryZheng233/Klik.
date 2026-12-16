@@ -168,19 +168,33 @@ extension OptimizationTests {
 
 extension OptimizationTests {
     @MainActor
-    func testExportWaitsForHistoryWithoutAllowingLateCancellation() async throws {
+    func testExportReturnsToSystemCursorAndFinishesWhileHistoryIsStillWriting() async throws {
         _ = NSApplication.shared
         let image = try XCTUnwrap(CaptureImage.bitmap(width: 640, height: 480)?.makeImage())
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        var recording = false
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let writing = expectation(description: "History write started")
+        let allowWrite = DispatchSemaphore(value: 0)
+        let history = CaptureHistory(directory: directory, writeData: { data, url in
+            writing.fulfill()
+            guard allowWrite.wait(timeout: .now() + 5) == .success else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try data.write(to: url)
+        })
+        var write: Task<Void, Error>?
         var outcomes: [CapturePanel.Outcome] = []
         let panel = CapturePanel(frame: CGRect(x: -2000, y: -2000, width: 640, height: 480),
-                                 image: image, pasteboard: board, recordCapture: { _ in
-            recording = true
-            try? await Task.sleep(for: .milliseconds(200))
+                                 image: image, pasteboard: board, recordCapture: { png in
+            guard let pending = history.prepareRecord(png) else { return }
+            write = Task.detached { try history.record(pending) }
         }) { outcomes.append($0) }
-        defer { panel.orderOut(nil) }
+        defer {
+            allowWrite.signal()
+            panel.orderOut(nil)
+        }
         let canvas = try XCTUnwrap(panel.contentView as? CaptureView)
         func event(_ type: NSEvent.EventType, _ point: CGPoint) throws -> NSEvent {
             try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
@@ -190,14 +204,23 @@ extension OptimizationTests {
         canvas.mouseDown(with: try event(.leftMouseDown, start))
         canvas.mouseDragged(with: try event(.leftMouseDragged, end))
         canvas.mouseUp(with: try event(.leftMouseUp, end))
+        let pointer = try XCTUnwrap(canvas.subviews.first {
+            $0.identifier == NSUserInterfaceItemIdentifier("capturePointer")
+        })
         canvas.export(.clipboard)
-        for _ in 0..<200 where !recording { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertTrue(recording)
         XCTAssertTrue(canvas.isExporting)
-        canvas.cancel()
-        XCTAssertTrue(outcomes.isEmpty)
-        try await waitForCaptureExport(canvas)
+        canvas.updatePointer(at: start, force: true)
+        XCTAssertTrue(pointer.isHidden)
+        await fulfillment(of: [writing], timeout: 2)
+        XCTAssertFalse(canvas.isExporting)
         XCTAssertEqual(outcomes, [.exported])
+        let png = try XCTUnwrap(board.data(forType: .png))
+        XCTAssertNotNil(board.data(forType: .tiff))
+        XCTAssertTrue(try history.entries().isEmpty)
+        allowWrite.signal()
+        try await XCTUnwrap(write).value
+        let saved = try XCTUnwrap(history.entries().first)
+        XCTAssertEqual(try Data(contentsOf: saved), png)
     }
 
     func testHistoryPreviewScalesLargeImageWithoutChangingOriginal() throws {

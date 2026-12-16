@@ -268,6 +268,39 @@ final class TextRecognitionTests: XCTestCase {
     }
 
     @MainActor
+    func testCopyTracksEditedTextAfterEmptyOCRAndMosaic() throws {
+        _ = NSApplication.shared
+        let image = try XCTUnwrap(CaptureImage.bitmap(width: 240, height: 180)?.makeImage())
+        let view = TextRecognitionView(frame: CGRect(x: 0, y: 0, width: 900, height: 640), image: image,
+                                       imageSize: CGSize(width: 240, height: 180), strings: AppStrings())
+        func descendants(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(descendants) }
+        let views = descendants(view)
+        let editor = try XCTUnwrap(views.first { $0.identifier?.rawValue == "ocrText" } as? NSTextView)
+        let copy = try XCTUnwrap(views.first { $0.identifier?.rawValue == "ocrCopy" } as? NSButton)
+        var copied: String?
+        view.onCopy = { copied = $0 }
+        view.showResult("abc", emptyMessage: "")
+        editor.insertText("", replacementRange: NSRange(location: 0, length: 3))
+        XCTAssertFalse(copy.isEnabled)
+        XCTAssertTrue(view.preserveEditedTextForChangedImage(isDrawing: true))
+        XCTAssertTrue(view.preserveEditedTextForChangedImage(isDrawing: false))
+        XCTAssertFalse(copy.isEnabled)
+        editor.insertText("replacement", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertTrue(copy.isEnabled)
+        copy.performClick(nil)
+        XCTAssertEqual(copied, "replacement")
+        XCTAssertTrue(view.preserveEditedTextForChangedImage(isDrawing: true))
+        editor.didChangeText()
+        XCTAssertFalse(copy.isEnabled)
+        XCTAssertTrue(view.preserveEditedTextForChangedImage(isDrawing: false))
+        view.showLoading(preservingText: true)
+        editor.didChangeText()
+        XCTAssertFalse(copy.isEnabled)
+        view.showError("retry", preservingText: true)
+        XCTAssertTrue(copy.isEnabled)
+    }
+
+    @MainActor
     func testMosaicClearsOldTextAndRerunsRecognitionAfterDrawingAndUndo() async throws {
         _ = NSApplication.shared
         let context = try XCTUnwrap(CGContext(data: nil, width: 640, height: 480, bitsPerComponent: 8,

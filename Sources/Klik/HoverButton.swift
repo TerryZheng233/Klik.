@@ -2,7 +2,15 @@ import AppKit
 
 /// A restrained hover surface for the capture controls, preserving selected tool state.
 class HoverButton: NSButton {
+    private struct Confirmation {
+        let originalImage: NSImage?
+        let originalTint: NSColor?
+        let temporaryImage: NSImage
+        let id = UUID()
+    }
+
     private var hoverTracking: NSTrackingArea?
+    private var activeConfirmation: Confirmation?
     private(set) var hovered = false
     var tracksHover: Bool { true }
     var coachHighlighted = false { didSet { updateSurface(animated: true) } }
@@ -69,23 +77,26 @@ class HoverButton: NSButton {
             KlikTheme.setBackground(fill.cgColor, on: layer, animated: animated && window?.isVisible == true)
         }
     }
-}
-
-extension NSButton {
     func showBriefConfirmation(symbol: String, color: NSColor, duration: TimeInterval = 0.7) {
-        let previousImage = image
-        let previousTint = contentTintColor
-        guard let confirmation = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else { return }
-        confirmation.size = NSSize(width: 18, height: 18)
+        guard let temporary = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else { return }
+        let previous = activeConfirmation.flatMap { image === $0.temporaryImage ? $0 : nil }
+        let original: (image: NSImage?, tint: NSColor?) = previous.map { ($0.originalImage, $0.originalTint) }
+            ?? (image, contentTintColor)
+        let confirmation = Confirmation(originalImage: original.image, originalTint: original.tint, temporaryImage: temporary)
+        activeConfirmation = confirmation
+        temporary.size = NSSize(width: 18, height: 18)
         wantsLayer = true
         fadeConfirmation()
-        image = confirmation
+        image = temporary
         contentTintColor = color
+        let id = confirmation.id
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
-            guard let self, self.image === confirmation else { return }
+            guard let self, let confirmation = self.activeConfirmation, confirmation.id == id else { return }
+            self.activeConfirmation = nil
+            guard self.image === confirmation.temporaryImage else { return }
             self.fadeConfirmation()
-            self.image = previousImage
-            self.contentTintColor = previousTint
+            self.image = confirmation.originalImage
+            self.contentTintColor = confirmation.originalTint
         }
     }
 

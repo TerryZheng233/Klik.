@@ -5,6 +5,82 @@ import XCTest
 
 final class ScrollControlsTests: XCTestCase {
     @MainActor
+    func testControlsAndLivePreviewDoNotOverlapBesideFullHeightSelections() throws {
+        _ = NSApplication.shared
+        let screen = CGRect(x: -3000, y: -3000, width: 1200, height: 800)
+        for language in InterfaceLanguage.allCases {
+            for (x, width): (CGFloat, CGFloat) in [(0, 700), (500, 700), (0, 1072), (128, 1072)] {
+                let existing = Set(NSApp.windows.map(\.windowNumber))
+                let selection = CGRect(x: x, y: 0, width: width, height: screen.height)
+                let session = ScrollCaptureSession(selection: selection, screenFrame: screen, visibleFrame: screen,
+                                                   strings: AppStrings(language: language), record: { _ in }, finish: {})
+                defer { session.close() }
+                let windows = NSApp.windows.filter { !existing.contains($0.windowNumber) }
+                let preview = try XCTUnwrap(windows.compactMap { $0 as? ScrollLivePreview }.first)
+                let controls = try XCTUnwrap(windows.first { window in
+                    window.contentView?.subviews.contains { $0.identifier?.rawValue == "scrollControlSurface" } == true
+                })
+                let region = selection.offsetBy(dx: screen.minX, dy: screen.minY)
+                XCTAssertTrue(screen.contains(controls.frame))
+                XCTAssertTrue(screen.contains(preview.frame))
+                if width == 700 { XCTAssertFalse(controls.frame.intersects(region)) }
+                XCTAssertFalse(preview.frame.intersects(region))
+                XCTAssertFalse(controls.frame.intersects(preview.frame), "\(controls.frame) over \(preview.frame)")
+                let status = try XCTUnwrap(controls.contentView?.subviews.flatMap(\.subviews)
+                    .compactMap { $0 as? NSTextField }.first)
+                XCTAssertEqual(status.bounds.height, status.intrinsicContentSize.height, accuracy: 1)
+            }
+        }
+    }
+
+    @MainActor
+    func testWideStatusFitsWithThumbnailOnNarrowAndPortraitDisplays() throws {
+        let shadow = KlikTheme.panelShadowInset
+        for (width, height) in [(480, 800), (640, 480), (720, 1280), (768, 1024), (800, 600)] {
+            let visible = CGRect(x: -1400, y: 200, width: width, height: height)
+            let vertical = CGRect(x: visible.minX, y: visible.minY, width: visible.width / 2, height: visible.height)
+            for selection in [vertical, vertical.offsetBy(dx: vertical.width, dy: 0),
+                              CGRect(x: visible.minX, y: visible.minY, width: visible.width, height: visible.height - 165)] {
+                let preview = try XCTUnwrap(ScrollLivePreview.previewFrame(nextTo: selection, inside: visible))
+                let surface = ScrollCaptureSession.controlsFrame(size: CGSize(width: 400, height: 42),
+                    selection: selection, visible: visible, avoiding: preview)
+                let controls = surface.insetBy(dx: -shadow, dy: -shadow)
+                XCTAssertTrue(visible.contains(controls))
+                XCTAssertFalse(controls.intersects(preview), "\(controls) over \(preview)")
+            }
+        }
+    }
+
+    @MainActor
+    func testNarrowLivePreviewShowsBothDimensions() throws {
+        _ = NSApplication.shared
+        let screen = CGRect(x: -3000, y: -3000, width: 1000, height: 800)
+        let selection = CGRect(x: screen.minX, y: screen.minY, width: 872, height: 800)
+        let image = try XCTUnwrap(CaptureImage.bitmap(width: 21, height: 480)?.makeImage())
+        for language in InterfaceLanguage.allCases {
+            let preview = try XCTUnwrap(ScrollLivePreview(selection: selection, visibleFrame: screen,
+                                                           strings: AppStrings(language: language)))
+            defer { preview.orderOut(nil) }
+            preview.update(image: image, fullSize: CGSize(width: 1333, height: 30000))
+            let label = try XCTUnwrap(preview.contentView?.subviews.flatMap(\.subviews)
+                .compactMap { $0 as? NSTextField }.first)
+            XCTAssertTrue(label.stringValue.contains("1333") && label.stringValue.contains("30000"))
+            XCTAssertGreaterThanOrEqual(label.bounds.width, label.intrinsicContentSize.width)
+        }
+    }
+
+    @MainActor
+    func testLivePreviewFitsAboveOrBelowWideSelections() throws {
+        let visible = CGRect(x: -1100, y: 200, width: 1000, height: 780)
+        for selection in [CGRect(x: -1070, y: 200, width: 940, height: 580),
+                          CGRect(x: -1070, y: 400, width: 940, height: 580)] {
+            let frame = try XCTUnwrap(ScrollLivePreview.previewFrame(nextTo: selection, inside: visible))
+            XCTAssertTrue(visible.contains(frame))
+            XCTAssertFalse(frame.intersects(selection))
+        }
+    }
+
+    @MainActor
     func testCommandScrollZoomsAtPointerWithoutChangingExportPixels() throws {
         _ = NSApplication.shared
         let screen = try XCTUnwrap(NSScreen.screens.first)
@@ -65,16 +141,25 @@ final class ScrollControlsTests: XCTestCase {
         let context = try XCTUnwrap(CGContext(data: nil, width: 300, height: 600, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
         let image = try XCTUnwrap(context.makeImage())
-        for language in [InterfaceLanguage.english, .simplifiedChinese] {
-            let preview = ScrollCapturePreview(image: image, axis: .vertical,
-                screenFrame: CGRect(x: -3000, y: -3000, width: 1440, height: 900),
-                strings: AppStrings(language: language), message: nil)
-            defer { preview.orderOut(nil) }
-            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-            let label = try XCTUnwrap(descendants(try XCTUnwrap(preview.contentView)).compactMap { $0 as? NSTextField }
-                .first { $0.identifier?.rawValue == "scrollPreviewSizeHint" })
-            XCTAssertFalse(label.isHidden)
-            XCTAssertGreaterThanOrEqual(label.frame.width, label.intrinsicContentSize.width)
+        for language in InterfaceLanguage.allCases {
+            let strings = AppStrings(language: language)
+            for size in [CGSize(width: 1440, height: 900), CGSize(width: 640, height: 480)] {
+                let preview = ScrollCapturePreview(image: image, axis: .vertical,
+                    screenFrame: CGRect(origin: CGPoint(x: -3000, y: -3000), size: size), strings: strings, message: nil)
+                defer { preview.orderOut(nil) }
+                func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+                let views = descendants(try XCTUnwrap(preview.contentView))
+                let hint = try XCTUnwrap(views.first { $0.identifier?.rawValue == "scrollPreviewSizeHint" } as? NSTextField)
+                let dimensions = try XCTUnwrap(views.compactMap { $0 as? NSTextField }.first {
+                    $0.stringValue == strings(.scrollDimensions, image.width, image.height)
+                })
+                let toolbar = try XCTUnwrap(views.first { $0.identifier?.rawValue == "scrollPreviewToolbar" })
+                for label in [hint, dimensions] {
+                    XCTAssertFalse(label.isHidden)
+                    XCTAssertGreaterThanOrEqual(label.frame.width, label.intrinsicContentSize.width, "\(size) \(language)")
+                    XCTAssertFalse(label.frame.intersects(toolbar.frame))
+                }
+            }
         }
     }
     @MainActor

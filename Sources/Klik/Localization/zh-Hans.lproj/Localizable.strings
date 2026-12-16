@@ -179,6 +179,7 @@
 "toolScrollCapture" = "滚动截图";
 "scrollSelectionSmall" = "请框选至少 64 × 96 点的滚动区域。";
 "scrollSelectionMarked" = "请撤销标注或重新框选，再开始滚动截图。";
+"scrollWindowSelection" = "按 Esc 退出，重新截图并拖动框选滚动区域。";
 "scrollStarting" = "正在获取第一帧…";
 "scrollReady" = "在框内上下或左右滚动。首次滚动会锁定纵向或横向。";
 "scrollProgress" = "已拼接 %lld 像素高。可以继续滚动，或点「完成」。";

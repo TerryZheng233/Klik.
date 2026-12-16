@@ -17,6 +17,50 @@ final class CapturePanelTests: XCTestCase {
     }
 
     @MainActor
+    func testUndoAndRedoMarksKeepLatestCaptureBounds() async throws {
+        _ = NSApplication.shared
+        let strings = AppStrings(language: .english)
+        var saved: Data?
+        let panel = CapturePanel(frame: CGRect(x: -2000, y: -2000, width: 640, height: 480),
+                                 image: try testImage(), strings: strings, saveDownload: { saved = $0 }) { _ in }
+        defer { panel.orderOut(nil) }
+        let canvas = try XCTUnwrap(panel.contentView as? CaptureView)
+        func drag(_ start: CGPoint, _ end: CGPoint) throws {
+            canvas.mouseDown(with: try mouse(.leftMouseDown, at: start, in: panel))
+            canvas.mouseDragged(with: try mouse(.leftMouseDragged, at: end, in: panel))
+            canvas.mouseUp(with: try mouse(.leftMouseUp, at: end, in: panel))
+        }
+        func pressZ(_ flags: NSEvent.ModifierFlags) throws {
+            panel.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "z",
+                charactersIgnoringModifiers: "z", isARepeat: false, keyCode: UInt16(kVK_ANSI_Z))))
+        }
+        try drag(CGPoint(x: 100, y: 80), CGPoint(x: 500, y: 400))
+        let toolbar = try XCTUnwrap(canvas.subviews.first { $0 is NSVisualEffectView })
+        try XCTUnwrap(toolbar.subviews.compactMap { $0 as? NSButton }
+            .first { $0.toolTip == strings(.toolRectangle) }).performClick(nil)
+        try drag(CGPoint(x: 162, y: 118), CGPoint(x: 190, y: 162))
+        XCTAssertEqual(canvas.marks.count, 1)
+        try drag(CGPoint(x: 500, y: 400), CGPoint(x: 340, y: 300))
+        var changes: [CGSize] = []
+        canvas.onDocumentSizeChange = { changes.append($0) }
+        try pressZ(.command)
+        XCTAssertTrue(canvas.marks.isEmpty)
+        XCTAssertTrue(changes.isEmpty)
+        try drag(CGPoint(x: 340, y: 300), CGPoint(x: 310, y: 260))
+        try pressZ([.command, .shift])
+        XCTAssertEqual(canvas.marks.count, 1)
+        XCTAssertEqual(changes, [CGSize(width: 210, height: 180)])
+        try pressZ(.command)
+        canvas.export(.downloads)
+        try await waitForCaptureExport(canvas)
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(XCTUnwrap(saved) as CFData, nil))
+        let output = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual(output.width, 210)
+        XCTAssertEqual(output.height, 180)
+    }
+
+    @MainActor
     func testLongImageCropExportsAtOriginalResolution() throws {
         _ = NSApplication.shared
         let bitmap = try XCTUnwrap(CGContext(data: nil, width: 1200, height: 2400, bitsPerComponent: 8,
@@ -155,6 +199,34 @@ final class CapturePanelTests: XCTestCase {
         XCTAssertFalse(canvas.isWindowSnapHeld, "The original panel keeps selecting windows after Space is released")
     }
 
+    @MainActor
+    func testHoldingSpaceUsesSystemCursorOverAndBetweenWindows() throws {
+        _ = NSApplication.shared
+        let target = WindowSnap(id: 1, frame: CGRect(x: 100, y: 100, width: 200, height: 200))
+        let panel = CapturePanel(frame: CGRect(x: -2000, y: -2000, width: 640, height: 480),
+                                 image: try testImage(), windowTargets: [target]) { _ in }
+        defer { panel.orderOut(nil) }
+        let canvas = try XCTUnwrap(panel.contentView as? CaptureView)
+        let pointer = try XCTUnwrap(canvas.subviews.first {
+            $0.identifier == NSUserInterfaceItemIdentifier("capturePointer")
+        })
+        let inside = CGPoint(x: 150, y: 330)
+        let outside = CGPoint(x: 30, y: 450)
+        canvas.updatePointer(at: inside)
+        panel.sendEvent(try space(.keyDown))
+        canvas.updatePointer(at: inside)
+        XCTAssertTrue(pointer.isHidden)
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+        NSCursor.arrow.set()
+        canvas.updatePointer(at: inside)
+        XCTAssertEqual(NSCursor.current, .pointingHand)
+        canvas.updatePointer(at: outside)
+        XCTAssertTrue(pointer.isHidden)
+        XCTAssertEqual(NSCursor.current, .crosshair)
+        panel.sendEvent(try space(.keyUp))
+        XCTAssertFalse(canvas.isWindowSnapHeld)
+    }
+
     func testMagnifierStaysInsideDisplayAtEachCorner() {
         let bounds = CGRect(x: 0, y: 0, width: 640, height: 480)
         for point in [CGPoint(x: 1, y: 1), CGPoint(x: 639, y: 1),
@@ -213,6 +285,44 @@ final class CapturePanelTests: XCTestCase {
         let right = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2 + 20, y: y)?.usingColorSpace(.deviceRGB))
         XCTAssertGreaterThan(left.redComponent, left.blueComponent)
         XCTAssertGreaterThan(right.blueComponent, right.redComponent)
+    }
+
+    @MainActor
+    func testScrollingRequiresScreenSelectionInsteadOfProjectedWindow() async throws {
+        _ = NSApplication.shared
+        let image = try testImage()
+        let strings = AppStrings(language: .english)
+        let target = WindowSnap(id: 123, frame: CGRect(x: -180, y: 40, width: 500, height: 400))
+        var scrollRegions: [CGRect] = []
+        let panel = CapturePanel(frame: CGRect(x: -2000, y: -2000, width: 640, height: 480),
+                                 image: image, windowTargets: [target], strings: strings,
+                                 captureWindow: { _ in image }, startScrollCapture: { scrollRegions.append($0) }) { _ in }
+        defer { panel.orderOut(nil) }
+        let canvas = try XCTUnwrap(panel.contentView)
+        func scrollButton(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.accessibilityLabel() == strings(.toolScrollCapture) { return button }
+            return view.subviews.lazy.compactMap(scrollButton(in:)).first
+        }
+        let button = try XCTUnwrap(scrollButton(in: canvas))
+        let windowPoint = CGPoint(x: 100, y: 330)
+        panel.sendEvent(try space(.keyDown))
+        canvas.mouseDown(with: try mouse(.leftMouseDown, at: windowPoint, in: panel))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, at: windowPoint, in: panel))
+        panel.sendEvent(try space(.keyUp))
+        for _ in 0..<30 where button.isHiddenOrHasHiddenAncestor { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(button.isHiddenOrHasHiddenAncestor)
+        XCTAssertFalse(button.isEnabled)
+        button.performClick(nil)
+        XCTAssertTrue(scrollRegions.isEmpty)
+
+        let start = CGPoint(x: 575, y: 420)
+        let end = CGPoint(x: 350, y: 240)
+        canvas.mouseDown(with: try mouse(.leftMouseDown, at: start, in: panel))
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, at: end, in: panel))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, at: end, in: panel))
+        XCTAssertTrue(button.isEnabled)
+        button.performClick(nil)
+        XCTAssertEqual(scrollRegions, [CGRect(x: 350, y: 60, width: 225, height: 180)])
     }
 
     @MainActor
@@ -551,6 +661,43 @@ final class CapturePanelTests: XCTestCase {
     }
 
     @MainActor
+    func testDoubleClickOnAMarkOrSelectionHandleDoesNotCopy() async throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("keep", forType: .string)
+        let strings = AppStrings(language: .english)
+        let panel = CapturePanel(frame: CGRect(x: -2000, y: -2000, width: 640, height: 480),
+                                 image: try testImage(), strings: strings, pasteboard: board) { _ in
+            XCTFail("Editing a mark or selection must not finish capture")
+        }
+        defer { panel.orderOut(nil) }
+        let canvas = try XCTUnwrap(panel.contentView as? CaptureView)
+        func drag(from start: CGPoint, to end: CGPoint) throws {
+            canvas.mouseDown(with: try mouse(.leftMouseDown, at: start, in: panel))
+            canvas.mouseDragged(with: try mouse(.leftMouseDragged, at: end, in: panel))
+            canvas.mouseUp(with: try mouse(.leftMouseUp, at: end, in: panel))
+        }
+        try drag(from: CGPoint(x: 50, y: 430), to: CGPoint(x: 590, y: 50))
+        let toolbar = try XCTUnwrap(canvas.subviews.first { $0 is NSVisualEffectView })
+        let rectangle = try XCTUnwrap(toolbar.subviews.compactMap { $0 as? NSButton }.first {
+            $0.toolTip == strings(.toolRectangle)
+        })
+        rectangle.performClick(nil)
+        try drag(from: CGPoint(x: 150, y: 320), to: CGPoint(x: 350, y: 180))
+        rectangle.performClick(nil)
+        XCTAssertEqual(canvas.marks.count, 1)
+        for point in [CGPoint(x: 150, y: 250), CGPoint(x: 51, y: 240)] {
+            for count in 1...2 {
+                canvas.mouseDown(with: try mouse(.leftMouseDown, at: point, in: panel, count: count))
+                canvas.mouseUp(with: try mouse(.leftMouseUp, at: point, in: panel, count: count))
+            }
+            try await waitForCaptureExport(canvas)
+            XCTAssertEqual(board.string(forType: .string), "keep")
+        }
+    }
+
+    @MainActor
     func testDoubleClickCopiesDisplay() async throws {
         _ = NSApplication.shared
         let image = try testImage()
@@ -611,9 +758,89 @@ final class CapturePanelTests: XCTestCase {
             if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
             canvas.mouseDown(with: try mouse(.leftMouseDown, at: point, in: panel, count: 2))
             canvas.mouseUp(with: try mouse(.leftMouseUp, at: point, in: panel, count: 2))
+            XCTAssertTrue(panel.isExporting)
             await fulfillment(of: [exported], timeout: 2)
             XCTAssertNotNil(board.data(forType: .png))
         }
+    }
+
+    @MainActor
+    func testReturnWhileWindowLoadsCopiesItOnceAndEscapeCanStillCancel() async throws {
+        _ = NSApplication.shared
+        let target = WindowSnap(id: 123, frame: CGRect(x: 400, y: 80, width: 160, height: 160))
+        let windowImage = try XCTUnwrap(CaptureImage.bitmap(width: 320, height: 320)?.makeImage())
+        for cancel in [false, true] {
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            board.setString("keep", forType: .string)
+            var outcomes: [CapturePanel.Outcome] = []
+            let panel = CapturePanel(frame: CGRect(x: -2000, y: -2000, width: 640, height: 480),
+                                     image: try testImage(), windowTargets: [target],
+                                     captureWindow: { _ in windowImage }, pasteboard: board) { outcomes.append($0) }
+            defer { panel.orderOut(nil) }
+            let canvas = try XCTUnwrap(panel.contentView as? CaptureView)
+            let point = CGPoint(x: 450, y: 320)
+            panel.sendEvent(try space(.keyDown))
+            canvas.mouseDown(with: try mouse(.leftMouseDown, at: point, in: panel))
+            canvas.mouseUp(with: try mouse(.leftMouseUp, at: point, in: panel))
+            panel.sendEvent(try space(.keyUp))
+            func key(_ code: Int) throws {
+                panel.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
+                    modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil,
+                    characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(code))))
+            }
+            try key(kVK_Return)
+            try key(kVK_ANSI_KeypadEnter)
+            XCTAssertTrue(panel.isExporting)
+            if cancel { try key(kVK_Escape) }
+            await Task.yield()
+            try await waitForCaptureExport(canvas)
+            if cancel {
+                XCTAssertEqual(outcomes, [.cancelled])
+                XCTAssertEqual(board.string(forType: .string), "keep")
+            } else {
+                XCTAssertEqual(outcomes, [.exported])
+                XCTAssertEqual(board.data(forType: .png), CaptureImage.png(windowImage))
+            }
+        }
+    }
+
+    @MainActor
+    func testHeldSpaceDoesNotReachFirstResponderAfterSelectingWindow() async throws {
+        _ = NSApplication.shared
+        let image = try testImage()
+        let captured = expectation(description: "Window captured")
+        let target = WindowSnap(id: 123, frame: CGRect(x: 400, y: 80, width: 160, height: 160))
+        let panel = CapturePanel(frame: CGRect(x: -2_000, y: -2_000, width: 640, height: 480),
+                                 image: image, windowTargets: [target], captureWindow: { id in
+                                     XCTAssertEqual(id, target.id)
+                                     captured.fulfill()
+                                     return image
+                                 }) { _ in XCTFail("Capture closed") }
+        defer { panel.orderOut(nil) }
+        let canvas = try XCTUnwrap(panel.contentView)
+        let responder = SpaceKeyTestResponder(frame: .zero)
+        canvas.addSubview(responder)
+        let point = CGPoint(x: 450, y: 320)
+
+        panel.sendEvent(try space(.keyDown))
+        XCTAssertTrue(panel.isWindowSnapHeld)
+        canvas.mouseDown(with: try mouse(.leftMouseDown, at: point, in: panel))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, at: point, in: panel))
+        XCTAssertTrue(panel.makeFirstResponder(responder))
+        let repeatEvent = try space(.keyDown, isRepeat: true)
+        panel.sendEvent(repeatEvent)
+        XCTAssertEqual(responder.spaceKeyDowns, 0, "Space leaked while capturing the window")
+
+        await fulfillment(of: [captured], timeout: 2)
+        panel.sendEvent(repeatEvent)
+        XCTAssertEqual(responder.spaceKeyDowns, 0, "Space leaked after the selection was ready")
+
+        panel.sendEvent(try space(.keyUp))
+        XCTAssertFalse(panel.isWindowSnapHeld)
+        let previousCount = responder.spaceKeyDowns
+        panel.sendEvent(try space(.keyDown))
+        XCTAssertEqual(responder.spaceKeyDowns, previousCount + 1, "A fresh press should reach the responder")
     }
 
     @MainActor
@@ -1492,10 +1719,10 @@ final class CapturePanelTests: XCTestCase {
         XCTAssertTrue(Mark.mosaic([CGPoint(x: 50, y: 50)]).hitTest(CGPoint(x: 50, y: 50)))
     }
 
-    private func space(_ type: NSEvent.EventType) throws -> NSEvent {
+    private func space(_ type: NSEvent.EventType, isRepeat: Bool = false) throws -> NSEvent {
         try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: 0,
                                       windowNumber: 0, context: nil, characters: " ",
-                                      charactersIgnoringModifiers: " ", isARepeat: false,
+                                      charactersIgnoringModifiers: " ", isARepeat: isRepeat,
                                       keyCode: UInt16(kVK_Space)))
     }
 
@@ -1513,6 +1740,14 @@ final class CapturePanelTests: XCTestCase {
                                              space: CGColorSpaceCreateDeviceRGB(),
                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
         return try XCTUnwrap(context.makeImage())
+    }
+}
+
+private final class SpaceKeyTestResponder: NSView {
+    var spaceKeyDowns = 0
+    override var acceptsFirstResponder: Bool { true }
+    override func keyDown(with event: NSEvent) {
+        if Int(event.keyCode) == kVK_Space { spaceKeyDowns += 1 }
     }
 }
 

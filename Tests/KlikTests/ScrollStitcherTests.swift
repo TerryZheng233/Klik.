@@ -38,6 +38,28 @@ final class ScrollStitcherTests: XCTestCase {
         XCTAssertEqual(CaptureImage.png(try XCTUnwrap(stitcher.render())), CaptureImage.png(expected))
     }
 
+    func testExtensionFromAReboundedFrameSkipsAlreadyStitchedRows() throws {
+        let document = try page(height: 900)
+        let extraRows = 100
+        let reboundRows = 40
+        for edge in ScrollVerticalEdge.allCases {
+            let top = edge == .top
+            let peak = top ? 100 : 171
+            let settled = peak + (top ? reboundRows : -reboundRows)
+            var stitcher = ScrollStitcher()
+            XCTAssertEqual(stitcher.append(try crop(document, y: top ? 171 : 100, height: viewportHeight)), .waiting)
+            XCTAssertEqual(stitcher.append(try crop(document, y: peak, height: viewportHeight)), .extended)
+            XCTAssertEqual(stitcher.append(try crop(document, y: settled, height: viewportHeight)), .waiting)
+            let expanded = try crop(document, y: top ? settled - extraRows : settled, height: viewportHeight + extraRows)
+            XCTAssertEqual(stitcher.availableRows(at: edge, from: expanded), extraRows - reboundRows)
+            XCTAssertEqual(stitcher.extendEdge(edge, from: expanded, extraRows: extraRows - reboundRows + 1), .unaligned)
+            let selectedRows = 55
+            XCTAssertEqual(stitcher.extendEdge(edge, from: expanded, extraRows: selectedRows), .extended)
+            let expected = try crop(document, y: top ? peak - selectedRows : 100, height: viewportHeight + 71 + selectedRows)
+            XCTAssertEqual(CaptureImage.png(try XCTUnwrap(stitcher.render())), CaptureImage.png(expected))
+        }
+    }
+
     func testStitchesAtOriginalResolutionWithAnExactFinalOffset() throws {
         let document = try page(height: 900)
         var stitcher = ScrollStitcher()
@@ -53,6 +75,63 @@ final class ScrollStitcherTests: XCTestCase {
         XCTAssertEqual(image.width, width)
         XCTAssertEqual(image.height, 506)
         XCTAssertEqual(CaptureImage.png(image), CaptureImage.png(try crop(document, y: 0, height: 506)))
+    }
+
+    func testLiveThumbnailFitsItsBudgetAndLeavesFullResolutionIntact() throws {
+        let document = try page(height: 900)
+        var stitcher = ScrollStitcher()
+        XCTAssertEqual(stitcher.append(try crop(document, y: 0, height: viewportHeight)), .waiting)
+        let firstThumbnail = try XCTUnwrap(stitcher.render(maxPixelSize: 128))
+        XCTAssertEqual(firstThumbnail.height, 128)
+        XCTAssertEqual(stitcher.append(try crop(document, y: 71, height: viewportHeight)), .extended)
+        let thumbnail = try XCTUnwrap(stitcher.render(maxPixelSize: 128))
+        XCTAssertEqual(thumbnail.height, 128)
+        XCTAssertLessThan(thumbnail.width, firstThumbnail.width)
+        XCTAssertEqual(stitcher.imageSize, CGSize(width: width, height: viewportHeight + 71))
+        XCTAssertEqual(CaptureImage.png(try XCTUnwrap(stitcher.render())),
+                       CaptureImage.png(try crop(document, y: 0, height: viewportHeight + 71)))
+    }
+
+    func testThumbnailHasNoTransparentSeamsBetweenOpaqueStrips() throws {
+        let document = try page(height: 1400)
+        var stitcher = ScrollStitcher()
+        for y in stride(from: 0, through: 1080, by: 54) {
+            let update = stitcher.append(try crop(document, y: y, height: viewportHeight))
+            XCTAssertEqual(update, y == 0 ? .waiting : .extended)
+        }
+        let image = try XCTUnwrap(stitcher.render(maxPixelSize: 128))
+        let bitmap = try XCTUnwrap(CaptureImage.bitmap(width: image.width, height: image.height))
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let pixels = try XCTUnwrap(bitmap.data).assumingMemoryBound(to: UInt8.self)
+        let translucentRows = (0..<image.height).filter { row in
+            (0..<image.width).contains { pixels[row * bitmap.bytesPerRow + $0 * 4 + 3] != 255 }
+        }
+        XCTAssertEqual(translucentRows, [])
+    }
+
+    func testReboundExactlyToPreviousFrameKeepsThePeakAndTracksTheRestingPosition() throws {
+        let document = try page(height: 900)
+        for delta in [1, -1] {
+            func frame(_ step: Int) throws -> CGImage {
+                try crop(document, y: 200 + delta * step, height: viewportHeight)
+            }
+            let edge: ScrollVerticalEdge = delta > 0 ? .bottom : .top
+            var stitcher = ScrollStitcher()
+            let start = try frame(0), rest = try frame(70)
+            XCTAssertEqual(stitcher.append(start), .waiting)
+            XCTAssertEqual(stitcher.append(start), .waiting)
+            XCTAssertEqual(stitcher.append(rest), .extended)
+            XCTAssertEqual(stitcher.append(rest), .waiting)
+            XCTAssertEqual(stitcher.append(try frame(75)), .waiting)
+            XCTAssertEqual(stitcher.append(rest), .extended)
+            XCTAssertEqual(stitcher.scrollOrigin, 70 * delta)
+            XCTAssertEqual(stitcher.extensionOverlap(at: edge), 5)
+            XCTAssertEqual(stitcher.length, viewportHeight + 75)
+            let expanded = try crop(document, y: delta > 0 ? 270 : 100, height: viewportHeight + 30)
+            XCTAssertEqual(stitcher.availableRows(at: edge, from: expanded), 25)
+            let expected = try crop(document, y: delta > 0 ? 200 : 125, height: viewportHeight + 75)
+            XCTAssertEqual(CaptureImage.png(try XCTUnwrap(stitcher.render())), CaptureImage.png(expected))
+        }
     }
 
     func testFixedHeaderAndFooterAppearOnlyOnce() throws {
@@ -91,6 +170,26 @@ final class ScrollStitcherTests: XCTestCase {
         XCTAssertEqual(stitcher.append(try frame(128)), .extended)
         XCTAssertEqual(CaptureImage.png(try XCTUnwrap(stitcher.render())),
                        CaptureImage.png(try crop(document, y: 0, height: viewportHeight + 128)))
+    }
+
+    func testRepeatedFramesPreserveLostAlignmentAndFlushSmallStepsOnDone() throws {
+        let document = try page(height: 900)
+        func frame(_ offset: Int) throws -> CGImage { try crop(document, y: offset, height: viewportHeight) }
+        var stitcher = ScrollStitcher()
+        let first = try frame(0), moved = try frame(65), jump = try frame(390), last = try frame(69)
+        XCTAssertEqual(stitcher.append(first), .waiting)
+        XCTAssertEqual(stitcher.append(first), .waiting)
+        XCTAssertEqual(stitcher.append(moved), .extended)
+        XCTAssertEqual(stitcher.append(moved), .waiting)
+        XCTAssertEqual(stitcher.append(jump), .unaligned)
+        XCTAssertEqual(stitcher.append(jump), .unaligned)
+        XCTAssertEqual(stitcher.append(last), .waiting)
+        XCTAssertEqual(stitcher.append(last), .waiting)
+        XCTAssertEqual(stitcher.commitLatest(), .extended)
+        XCTAssertEqual(stitcher.commitLatest(), .waiting)
+        XCTAssertEqual(stitcher.length, viewportHeight + 69)
+        let expected = try crop(document, y: 0, height: viewportHeight + 69)
+        XCTAssertEqual(CaptureImage.png(try XCTUnwrap(stitcher.render())), CaptureImage.png(expected))
     }
 
     func testPeriodicContentWithSeveralPossibleOffsetsIsRejected() throws {
@@ -200,8 +299,38 @@ final class ScrollStitcherTests: XCTestCase {
     }
 
     @MainActor
-    func testScrollSessionEnablesDoneAndOpensFullSizePreview() async throws {
-        try await checkScrollSessionPreview(extending: nil)
+    func testScrollSessionEnablesDoneAndCopiesFullSizePreview() async throws {
+        try await checkScrollSessionPreview(extending: nil, copyPreview: true)
+    }
+
+    @MainActor
+    func testFullScreenSelectionSkipsLiveThumbnailAndStillOpensPreview() async throws {
+        _ = NSApplication.shared
+        let document = try page(height: 900)
+        let source = FixtureScrollSource([try crop(document, y: 0, height: viewportHeight),
+                                          try crop(document, y: 71, height: viewportHeight)])
+        let screen = CGRect(x: -3000, y: -3000, width: 1000, height: 800)
+        let strings = AppStrings(language: .english)
+        let existing = Set(NSApp.windows.map(\.windowNumber))
+        let session = ScrollCaptureSession(selection: CGRect(origin: .zero, size: screen.size), screenFrame: screen,
+                                           visibleFrame: screen, strings: strings, record: { _ in }, finish: {})
+        defer { session.close() }
+        func newWindows() -> [NSWindow] { NSApp.windows.filter { !existing.contains($0.windowNumber) } }
+
+        session.start { _ in source }
+        let buttons = newWindows().compactMap(\.contentView).flatMap(\.subviews).flatMap(\.subviews)
+        let done = try XCTUnwrap(buttons.compactMap { $0 as? NSButton }
+            .first { $0.accessibilityIdentifier() == "scrollDone" })
+        for _ in 0..<200 where !done.isEnabled { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(done.isEnabled)
+        XCTAssertFalse(newWindows().contains { $0 is ScrollLivePreview })
+        done.performClick(nil)
+        for _ in 0..<200 where !newWindows().contains(where: { $0 is ScrollCapturePreview && $0.isVisible }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let preview = try XCTUnwrap(newWindows().first { $0 is ScrollCapturePreview && $0.isVisible })
+        let labels = try XCTUnwrap(preview.contentView?.subviews.first).subviews.compactMap { $0 as? NSTextField }
+        XCTAssertTrue(labels.contains { $0.stringValue == strings(.scrollDimensions, width, viewportHeight + 71) })
     }
 
     @MainActor
@@ -217,6 +346,225 @@ final class ScrollStitcherTests: XCTestCase {
     @MainActor
     func testScrollSessionCanExtendUpAndConfirmOnTopEdge() async throws {
         try await checkScrollSessionPreview(extending: .top)
+    }
+
+    @MainActor
+    func testCancellingExtendRestoresTheLastStitchedPreview() async throws {
+        try await checkScrollSessionPreview(extending: .bottom, cancelExtension: true)
+    }
+
+    @MainActor
+    func testTrackpadExtendAppearsWhenTheLastFrameArrivesAfterMomentum() async throws {
+        try await checkTrackpadExtend(reboundsBeforeHint: false)
+    }
+
+    @MainActor
+    func testTrackpadExtendOpensAndCopiesAfterAReboundBeforeTheHint() async throws {
+        try await checkTrackpadExtend(reboundsBeforeHint: true)
+    }
+
+    @MainActor
+    func testExtendHintClearsWhenThePageMovesBackWithoutWheelInput() async throws {
+        _ = NSApplication.shared
+        let document = try page(height: 900)
+        let initial = try crop(document, y: 0, height: viewportHeight)
+        let frontier = try crop(document, y: 100, height: viewportHeight)
+        let movedBack = try crop(document, y: 40, height: viewportHeight)
+        let screen = CGRect(x: -3000, y: -3000, width: 1000, height: 800)
+        let strings = AppStrings(language: .english)
+        let point = CGPoint(x: screen.minX + 140, y: screen.maxY - 150)
+        let progress = strings(.scrollProgress, viewportHeight + 100)
+        let jump = try crop(document, y: 600, height: viewportHeight)
+
+        for (precise, destination, status) in [(false, movedBack, progress), (true, movedBack, progress),
+                                                (false, jump, strings(.scrollUnaligned))] {
+            let source = FixtureScrollSource([initial, frontier])
+            let existing = Set(NSApp.windows.map(\.windowNumber))
+            let session = ScrollCaptureSession(
+                selection: CGRect(x: 100, y: 100, width: width, height: viewportHeight),
+                screenFrame: screen, visibleFrame: screen, strings: strings, record: { _ in }, finish: {})
+            defer { session.close() }
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+            func visibleViews() -> [NSView] {
+                NSApp.windows.filter { $0.isVisible && !existing.contains($0.windowNumber) }
+                    .compactMap(\.contentView).flatMap(descendants)
+            }
+            func button(_ identifier: String) -> NSButton? {
+                visibleViews().compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == identifier }
+            }
+            func showsStatus(_ message: String) -> Bool {
+                visibleViews().compactMap { $0 as? NSTextField }.contains { $0.stringValue == message }
+            }
+
+            session.start { _ in source }
+            for _ in 0..<200 where button("scrollDone")?.isEnabled != true { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(button("scrollDone")?.isEnabled, true)
+            session.observeVerticalScroll(-12, at: point, precise: precise, phase: precise ? .began : [])
+            if precise { session.observeVerticalScroll(0, at: point, precise: true, phase: .ended) }
+            for _ in 0..<200 where button("scrollExtend") == nil { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNotNil(button("scrollExtend"))
+            XCTAssertTrue(showsStatus(strings(.scrollBottomReached)))
+
+            source.send(destination)
+            for _ in 0..<125 where button("scrollExtend") != nil { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNil(button("scrollExtend"), "A sustained retreat should clear Extend even without another wheel event")
+            XCTAssertTrue(showsStatus(status))
+        }
+    }
+
+    @MainActor
+    private func checkTrackpadExtend(reboundsBeforeHint: Bool) async throws {
+        _ = NSApplication.shared
+        let document = try page(height: 900)
+        let first = try crop(document, y: 0, height: viewportHeight)
+        let second = try crop(document, y: 71, height: viewportHeight)
+        let middle = try crop(document, y: 111, height: viewportHeight)
+        let edge = try crop(document, y: 139, height: viewportHeight)
+        let reboundRows = 40
+        let reboundOrigin = 139 - reboundRows
+        let rebound = try crop(document, y: reboundOrigin, height: viewportHeight)
+        let expanded = try crop(document, y: reboundOrigin, height: viewportHeight + 100)
+        let source = FixtureScrollSource([first, second], extensionFrame: expanded)
+        let strings = AppStrings(language: .english)
+        let screen = CGRect(x: -3000, y: -3000, width: 1000, height: 800)
+        let pixelScale: CGFloat = reboundsBeforeHint ? 2 : 1
+        let selection = CGRect(x: 100, y: 100, width: CGFloat(width) / pixelScale,
+                               height: CGFloat(viewportHeight) / pixelScale)
+        let existing = Set(NSApp.windows.map(\.windowNumber))
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let session = ScrollCaptureSession(
+            selection: selection, screenFrame: screen, visibleFrame: screen, strings: strings, pasteboard: pasteboard,
+            record: { _ in XCTAssertTrue(reboundsBeforeHint) }, finish: {})
+        defer { session.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func visibleViews() -> [NSView] {
+            NSApp.windows.filter { $0.isVisible && !existing.contains($0.windowNumber) }
+                .compactMap(\.contentView).flatMap(descendants)
+        }
+        func button(_ identifier: String) -> NSButton? {
+            visibleViews().compactMap { $0 as? NSButton }
+                .first { $0.accessibilityIdentifier() == identifier }
+        }
+        let point = CGPoint(x: screen.minX + 140, y: screen.maxY - 160)
+        let outside = CGPoint(x: screen.minX + 20, y: point.y)
+        session.start { _ in source }
+        for _ in 0..<100 where button("scrollDone")?.isEnabled != true { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(button("scrollDone")?.isEnabled, true)
+
+        session.observeVerticalScroll(-12, at: point, precise: true, momentum: .changed)
+        try await Task.sleep(for: .milliseconds(275))
+        XCTAssertNil(button("scrollExtend"))
+
+        session.observeVerticalScroll(-40 / pixelScale, at: point, precise: true, phase: .began)
+        source.send(middle)
+        session.observeVerticalScroll(0, at: point, precise: true, phase: .ended)
+        try await Task.sleep(for: .milliseconds(290))
+        XCTAssertNil(button("scrollExtend"), "A gesture that moved the page should not show Extend just because it ended")
+
+        session.observeVerticalScroll(-12, at: point, precise: true, phase: .began)
+        session.observeVerticalScroll(0.5, at: point, precise: true, phase: .changed)
+        session.observeVerticalScroll(0, at: point, precise: true, phase: .ended)
+        try await Task.sleep(for: .milliseconds(130))
+        session.observeVerticalScroll(-16, at: point, precise: true, momentum: .began)
+        session.observeVerticalScroll(-8, at: outside, precise: true, momentum: .changed)
+        try await Task.sleep(for: .milliseconds(135))
+        XCTAssertNil(button("scrollExtend"), "Momentum must delay the hint")
+        session.observeVerticalScroll(0, at: outside, precise: true, momentum: .ended)
+        if reboundsBeforeHint {
+            // The device trace reached its furthest point in a small step that was still pending.
+            source.send(try crop(document, y: 131, height: viewportHeight))
+        }
+        source.send(edge)
+        if reboundsBeforeHint {
+            source.send(rebound)
+        }
+        for _ in 0..<100 where button("scrollExtend") == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let extend = try XCTUnwrap(button("scrollExtend"))
+
+        if reboundsBeforeHint {
+            extend.performClick(nil)
+            func surface(_ id: String) -> NSView? { visibleViews().first { $0.identifier?.rawValue == id } }
+            for _ in 0..<100 where surface("scrollExtensionSelection") == nil { try await Task.sleep(for: .milliseconds(10)) }
+            let canvas = try XCTUnwrap(surface("scrollExtensionSelection"))
+            let screenBottom = screen.maxY - selection.maxY
+            XCTAssertEqual(try XCTUnwrap(extend.window?.frame.midY), screenBottom - CGFloat(reboundRows) / pixelScale,
+                           accuracy: 0.5)
+            let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                              wheel1: -25, wheel2: 0, wheel3: 0))
+            canvas.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
+            let expectedHeight = viewportHeight + 139 + 50
+            let label = try XCTUnwrap(surface("scrollLivePreviewDimensions") as? NSTextField)
+            for _ in 0..<100 where label.stringValue != strings(.scrollDimensions, width, expectedHeight) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(label.stringValue, strings(.scrollDimensions, width, expectedHeight))
+            extend.performClick(nil)
+            for _ in 0..<100 where surface("scrollPreviewSurface") == nil { try await Task.sleep(for: .milliseconds(10)) }
+            let preview = try XCTUnwrap(surface("scrollPreviewSurface")?.window)
+            let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: preview.windowNumber, context: nil, characters: "\r",
+                charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+            preview.sendEvent(enter)
+            for _ in 0..<100 where pasteboard.data(forType: .png) == nil { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(try XCTUnwrap(pasteboard.data(forType: .png)),
+                           CaptureImage.png(try crop(document, y: 0, height: expectedHeight)))
+            return
+        }
+
+        source.send(rebound)
+        try await Task.sleep(for: .milliseconds(290))
+        XCTAssertTrue(button("scrollExtend") === extend, "A passive rebound must not hide the hint")
+        source.send(edge)
+        try await Task.sleep(for: .milliseconds(60))
+
+        session.observeVerticalScroll(16, at: point, precise: true, phase: .began)
+        source.send(rebound)
+        for _ in 0..<100 where button("scrollExtend") != nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(button("scrollExtend"), "An intentional retreat should hide the hint")
+    }
+
+    @MainActor
+    func testJumpThenIdleShowsLostAlignmentAndLastMatchedPreviewUntilRecovery() async throws {
+        _ = NSApplication.shared
+        let document = try page(height: 900)
+        func frame(_ offset: Int) throws -> CGImage { try crop(document, y: offset, height: viewportHeight) }
+        let source = FixtureScrollSource([try frame(0), try frame(71)])
+        let screen = CGRect(x: -3000, y: -3000, width: 1000, height: 800)
+        let strings = AppStrings(language: .english)
+        let existing = Set(NSApp.windows.map(\.windowNumber))
+        let session = ScrollCaptureSession(
+            selection: CGRect(x: 100, y: 100, width: width, height: viewportHeight),
+            screenFrame: screen, visibleFrame: screen, strings: strings, record: { _ in }, finish: {})
+        defer { session.close() }
+        session.start { _ in source }
+        let labels = NSApp.windows.filter { !existing.contains($0.windowNumber) }
+            .compactMap(\.contentView).flatMap(\.subviews).flatMap(\.subviews).compactMap { $0 as? NSTextField }
+        let size = try XCTUnwrap(labels.first { $0.identifier?.rawValue == "scrollLivePreviewDimensions" })
+        let status = try XCTUnwrap(labels.first { $0.stringValue == strings(.scrollStarting) })
+        func check(_ label: NSTextField, _ expected: String) async throws {
+            for _ in 0..<150 where label.stringValue != expected { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(label.stringValue, expected)
+        }
+
+        try await check(size, strings(.scrollDimensions, width, viewportHeight + 71))
+        source.send(try frame(77))
+        let jump = try frame(600)
+        source.send(jump)
+        // An idle screen need not send another complete frame after a scrollbar jump.
+        try await check(status, strings(.scrollUnaligned))
+        XCTAssertEqual(size.stringValue, strings(.scrollDimensions, width, viewportHeight + 77))
+        source.send(try frame(110))
+        try await check(status, strings(.scrollProgress, viewportHeight + 110))
+        try await check(size, strings(.scrollDimensions, width, viewportHeight + 110))
+
+        // A transient mismatch must not replace the recovered progress with a stale warning.
+        source.send(jump)
+        source.send(try frame(145))
+        let recovered = strings(.scrollProgress, viewportHeight + 145)
+        try await check(status, recovered)
+        try await Task.sleep(for: .milliseconds(420))
+        XCTAssertEqual(status.stringValue, recovered)
     }
 
     @MainActor
@@ -279,7 +627,8 @@ final class ScrollStitcherTests: XCTestCase {
     }
 
     @MainActor
-    private func checkScrollSessionPreview(extending edge: ScrollVerticalEdge?, confirmWithEnter: Bool = false) async throws {
+    private func checkScrollSessionPreview(extending edge: ScrollVerticalEdge?, confirmWithEnter: Bool = false,
+                                           copyPreview: Bool = false, cancelExtension: Bool = false) async throws {
         _ = NSApplication.shared
         let document = try page(height: 900)
         let upward = edge == .top
@@ -293,11 +642,20 @@ final class ScrollStitcherTests: XCTestCase {
         let strings = AppStrings(language: .english)
         let screen = CGRect(x: -3000, y: -3000, width: 1000, height: 800)
         let existing = Set(NSApp.windows.map(\.windowNumber))
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        var recordedPNG: Data?
+        var finished = false
         let session = ScrollCaptureSession(
             selection: CGRect(x: 100, y: selectionTop, width: CGFloat(width), height: CGFloat(viewportHeight)),
-            screenFrame: screen, visibleFrame: screen, strings: strings,
-            record: { _ in XCTFail("Preview should not write history") },
-            finish: { XCTFail("Completing capture should open a preview") }
+            screenFrame: screen, visibleFrame: screen, strings: strings, pasteboard: pasteboard,
+            record: { png in
+                XCTAssertTrue(copyPreview, "Opening the preview should not write history")
+                recordedPNG = png
+            }, finish: {
+                XCTAssertTrue(copyPreview, "Completing capture should open a preview")
+                finished = true
+            }
         )
         defer { session.close() }
 
@@ -316,13 +674,26 @@ final class ScrollStitcherTests: XCTestCase {
             return try XCTUnwrap(value(), "Timed out waiting for scroll capture state")
         }
 
-        session.start { _ in source }
+        var excludedWindows: Set<CGWindowID> = []
+        session.start { ids in
+            excludedWindows = ids
+            return source
+        }
         let controls = try XCTUnwrap(visibleSurface("scrollControlSurface"))
         let done = try XCTUnwrap(views(in: controls).compactMap { $0 as? NSButton }
             .first { $0.accessibilityIdentifier() == "scrollDone" })
         let status = try XCTUnwrap(views(in: controls).compactMap { $0 as? NSTextField }.first)
         XCTAssertFalse(done.isEnabled)
         _ = try await wait { done.isEnabled ? true : nil }
+        let live = try await wait { visibleSurface("scrollLivePreviewSurface") }
+        let livePanel = try XCTUnwrap(live.window)
+        XCTAssertTrue(livePanel.ignoresMouseEvents)
+        XCTAssertTrue(excludedWindows.contains(try XCTUnwrap(CGWindowID(exactly: livePanel.windowNumber))))
+        let thumbnail = try XCTUnwrap(views(in: live).first { $0.identifier?.rawValue == "scrollLivePreviewImage" } as? NSImageView)
+        XCTAssertNotNil(thumbnail.image)
+        let liveSize = try XCTUnwrap(views(in: live).first { $0.identifier?.rawValue == "scrollLivePreviewDimensions" } as? NSTextField)
+        let stitchedHeight = viewportHeight + 71
+        _ = try await wait { liveSize.stringValue == strings(.scrollDimensions, width, stitchedHeight) ? true : nil }
         if let edge {
             func extendButton() -> NSButton? {
                 NSApp.windows.lazy.filter { $0.isVisible && !existing.contains($0.windowNumber) }
@@ -395,27 +766,81 @@ final class ScrollStitcherTests: XCTestCase {
             XCTAssertEqual(done.toolTip, strings(.scrollBottomApply))
             XCTAssertTrue(done.image === doneIcon)
             XCTAssertEqual(source.capturedEdge, edge)
-            let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                              wheel1: Int32(direction * 100), wheel2: 0, wheel3: 0))
-            selection.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
-            XCTAssertEqual(controls.window?.frame, progressFrame)
-            XCTAssertEqual(try XCTUnwrap(bottom.window?.frame.midY), extendFrame.midY + CGFloat(direction * 100),
-                           accuracy: 0.5)
-            if confirmWithEnter {
-                let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+            func scrollSelection(by rows: Int) throws {
+                let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                                  wheel1: Int32(direction * rows), wheel2: 0, wheel3: 0))
+                selection.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
+            }
+            func checkLiveSelection(_ extraRows: Int) async throws {
+                let height = stitchedHeight + extraRows
+                _ = try await wait { liveSize.stringValue == strings(.scrollDimensions, width, height) ? true : nil }
+                let actual = try XCTUnwrap(thumbnail.image?.cgImage(forProposedRect: nil, context: nil, hints: nil))
+                let expected = try crop(document, y: upward ? edgeOrigin - extraRows : 0, height: height)
+                XCTAssertEqual(CaptureImage.png(actual), CaptureImage.png(expected))
+            }
+            try scrollSelection(by: 50)
+            try await checkLiveSelection(50)
+            try scrollSelection(by: -30)
+            try await checkLiveSelection(20)
+            if cancelExtension {
+                let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                     timestamp: 0, windowNumber: selection.window?.windowNumber ?? 0, context: nil,
-                    characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
-                selection.window?.sendEvent(enter)
+                    characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53))
+                selection.window?.sendEvent(escape)
+                try await checkLiveSelection(0)
+                done.performClick(nil)
             } else {
-                bottom.performClick(nil)
+                try scrollSelection(by: 80)
+                XCTAssertEqual(controls.window?.frame, progressFrame)
+                XCTAssertEqual(try XCTUnwrap(bottom.window?.frame.midY), extendFrame.midY + CGFloat(direction * 100),
+                               accuracy: 0.5)
+                if confirmWithEnter {
+                    let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                        timestamp: 0, windowNumber: selection.window?.windowNumber ?? 0, context: nil,
+                        characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+                    selection.window?.sendEvent(enter)
+                } else {
+                    bottom.performClick(nil)
+                }
             }
         } else {
             done.performClick(nil)
         }
         let preview = try await wait { visibleSurface("scrollPreviewSurface") }
         XCTAssertNil(visibleSurface("scrollControlSurface"))
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            XCTAssertEqual(livePanel.frame, try XCTUnwrap(preview.window?.frame))
+        }
+        _ = try await wait { livePanel.isVisible ? nil : true }
+        let expectedHeight = stitchedHeight + (edge == nil || cancelExtension ? 0 : 100)
+        if edge != nil {
+            XCTAssertEqual(liveSize.stringValue, strings(.scrollDimensions, width, expectedHeight))
+        }
         XCTAssertTrue(views(in: preview).compactMap { $0 as? NSTextField }
-            .contains { $0.stringValue == strings(.scrollDimensions, width, viewportHeight + 71 + (edge == nil ? 0 : 100)) })
+            .contains { $0.stringValue == strings(.scrollDimensions, width, expectedHeight) })
+        if copyPreview {
+            let window = try XCTUnwrap(preview.window)
+            let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+            window.sendEvent(enter)
+            _ = try await wait { finished ? true : nil }
+            session.close()
+            let png = try XCTUnwrap(pasteboard.data(forType: .png))
+            XCTAssertEqual(png, recordedPNG)
+            let pasteTarget = NSTextView(frame: CGRect(x: 0, y: 0, width: 600, height: 400))
+            pasteTarget.isRichText = true
+            pasteTarget.importsGraphics = true
+            XCTAssertTrue(pasteTarget.readSelection(from: pasteboard, type: .tiff))
+            XCTAssertGreaterThan(pasteTarget.string.count, 0)
+            XCTAssertNotNil(pasteTarget.textStorage?.attribute(.attachment, at: 0, effectiveRange: nil) as? NSTextAttachment)
+            let tiff = try XCTUnwrap(pasteboard.data(forType: .tiff))
+            for data in [png, tiff] {
+                let result = try XCTUnwrap(NSBitmapImageRep(data: data))
+                XCTAssertEqual(result.pixelsWide, width)
+                XCTAssertEqual(result.pixelsHigh, expectedHeight)
+            }
+        }
     }
 
     private func crop(_ document: CGImage, y: Int, height: Int) throws -> CGImage {

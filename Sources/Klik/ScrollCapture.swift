@@ -4,40 +4,68 @@ import CoreText
 
 private actor ScrollImageBuilder {
     private var stitcher = ScrollStitcher()
-    private var latest: CGImage?
 
-    func append(_ image: CGImage) -> (ScrollStitcher.Update, Int, ScrollAxis?, [ScrollVerticalEdge], Int?) {
-        latest = image
+    func append(_ image: CGImage) -> (ScrollStitcher.Update, Int, ScrollAxis?, [ScrollVerticalEdge: Int], Int?) {
         let update = stitcher.append(image)
-        return (update, stitcher.length, stitcher.axis,
-                ScrollVerticalEdge.allCases.filter { stitcher.isAtEdge($0) }, stitcher.scrollOrigin)
+        let overlaps = Dictionary(uniqueKeysWithValues: ScrollVerticalEdge.allCases.compactMap { edge in
+            stitcher.extensionOverlap(at: edge).map { (edge, $0) }
+        })
+        return (update, stitcher.length, stitcher.axis, overlaps, stitcher.scrollOrigin)
     }
 
     func commitLatest() -> ScrollStitcher.Update {
-        guard let latest else { return .waiting }
-        return stitcher.append(latest, final: true)
+        stitcher.commitLatest()
     }
 
-    func prepareExtension(at edge: ScrollVerticalEdge, from image: CGImage) -> Int {
+    func prepareExtension(at edge: ScrollVerticalEdge, from image: CGImage) -> (rows: Int, overlap: Int)? {
         let update = commitLatest()
-        guard update != .limit, update != .unaligned else { return 0 }
-        return stitcher.availableRows(at: edge, from: image)
+        guard update != .limit, update != .unaligned, let overlap = stitcher.extensionOverlap(at: edge) else { return nil }
+        let rows = stitcher.availableRows(at: edge, from: image)
+        return rows > 0 ? (rows, overlap) : nil
     }
 
     func extendEdge(_ edge: ScrollVerticalEdge, from image: CGImage, rows: Int) -> ScrollStitcher.Update {
         stitcher.extendEdge(edge, from: image, extraRows: rows)
     }
 
+    func thumbnail(maxPixelSize: Int, including selection: ScrollStitcher.EdgeSelection? = nil)
+        -> (image: CGImage, fullSize: CGSize)? {
+        stitcher.thumbnail(maxPixelSize: maxPixelSize, including: selection)
+    }
+
     func render() -> (CGImage, ScrollAxis)? {
         guard let image = stitcher.render(), let axis = stitcher.axis else { return nil }
         stitcher = ScrollStitcher()
-        latest = nil
         return (image, axis)
     }
 }
 
 @MainActor
 final class ScrollCaptureSession: NSObject {
+    private struct ExtendPosition {
+        let edge: ScrollVerticalEdge
+        let origin: Int
+        let length: Int
+
+        func advance(to origin: Int) -> Int {
+            edge == .bottom ? origin - self.origin : self.origin - origin
+        }
+    }
+
+    private struct ExtendAttempt {
+        var position: ExtendPosition
+        let precise: Bool
+        var distance: CGFloat
+
+        mutating func accountForMovement(to origin: Int, length: Int, pixelsPerPoint: CGFloat) {
+            let advance = position.advance(to: origin)
+            guard advance >= 0 else { return }
+            // Keep only input that did not move the page. A bounce back does not consume it twice.
+            distance = max(0, distance - CGFloat(advance) / pixelsPerPoint)
+            position = ExtendPosition(edge: position.edge, origin: origin, length: length)
+        }
+    }
+
     private let strings: AppStrings
     private let screenFrame: CGRect
     private let screenSelection: CGRect
@@ -46,23 +74,31 @@ final class ScrollCaptureSession: NSObject {
     private let controls: ScrollPassivePanel
     private let outline: NSPanel
     private let extendPanel: ScrollPassivePanel
+    private let livePreview: ScrollLivePreview?
     private var controlsSurface: NSView?
     private let status = NSTextField(wrappingLabelWithString: "")
+    private var currentStatus: (key: UIKey, length: Int?)?
     private let cancel = ScrollControlButton()
     private let done = ScrollControlButton()
     private let extendButton = ScrollExtendButton()
-    private let record: (Data) async -> Void
+    private let pasteboard: NSPasteboard
+    private let record: (Data) -> Void
     private let finish: () -> Void
     private var task: Task<Void, Never>?
     private var finishTask: Task<Void, Never>?
     private var extensionTask: Task<Void, Never>?
+    private var livePreviewTask: Task<Void, Never>?
+    private var livePreviewNeedsUpdate = false
     private var extendHintTask: Task<Void, Never>?
-    private var extendDepartureTask: Task<Void, Never>?
+    private var extendDeparture: (deadline: ContinuousClock.Instant, task: Task<Void, Never>)?
     private var scrollMonitor: Any?
-    private var eligibleEdges: [ScrollVerticalEdge] = []
-    private var pendingExtendEdge: ScrollVerticalEdge?
-    private var shownExtendEdge: ScrollVerticalEdge?
-    private var extendShownAtOrigin: Int?
+    private var extendOverlaps: [ScrollVerticalEdge: Int] = [:]
+    private var pendingExtend: ExtendAttempt?
+    private var trackpadDirection: ScrollVerticalEdge?
+    private var shownExtend: ExtendPosition?
+    private var departureDistance: CGFloat = 0
+    private var lastPixelsPerPoint: CGFloat = 1
+    private var lastFrameAligned = false
     private var lastScrollOrigin: Int?
     private var extensionPanel: ScrollExtensionPanel?
     private var source: (any ScrollCaptureFrameSource)?
@@ -70,22 +106,23 @@ final class ScrollCaptureSession: NSObject {
     private var cancelHotKey: GlobalHotKey?
     private var hasExtension = false
     private var finishing = false
-    private var exportCommitted = false
     private var stoppedMessage: UIKey?
-    private var unalignedSince: ContinuousClock.Instant?
+    private var unalignedWarning: Task<Void, Never>?
     private var lastLength = 0
 
     init(selection: CGRect, screenFrame: CGRect, visibleFrame: CGRect, strings: AppStrings,
-         record: @escaping (Data) async -> Void, finish: @escaping () -> Void) {
+         pasteboard: NSPasteboard = .general, record: @escaping (Data) -> Void, finish: @escaping () -> Void) {
         self.strings = strings
         self.screenFrame = screenFrame
         self.visibleFrame = visibleFrame
+        self.pasteboard = pasteboard
         self.record = record
         self.finish = finish
 
         let screenSelection = CGRect(x: screenFrame.minX + selection.minX, y: screenFrame.maxY - selection.maxY,
                                      width: selection.width, height: selection.height)
         self.screenSelection = screenSelection
+        livePreview = ScrollLivePreview(selection: screenSelection, visibleFrame: visibleFrame, strings: strings)
         let shadowInset = KlikTheme.panelShadowInset
         let size = CGSize(width: min(280, visibleFrame.width - 2 * shadowInset), height: 42)
         let controlsFrame = Self.controlsFrame(size: size, selection: screenSelection, visible: visibleFrame)
@@ -161,10 +198,14 @@ final class ScrollCaptureSession: NSObject {
         outline.orderFrontRegardless()
         controls.orderFrontRegardless()
         scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            guard event.momentumPhase.isEmpty, abs(event.scrollingDeltaY) > abs(event.scrollingDeltaX) else { return }
-            self?.observeVerticalScroll(event.scrollingDeltaY, at: NSEvent.mouseLocation)
+            let dy = event.scrollingDeltaY
+            let verticalDelta = abs(dy) > abs(event.scrollingDeltaX) ? dy : 0
+            self?.observeVerticalScroll(verticalDelta, at: NSEvent.mouseLocation,
+                                        precise: event.hasPreciseScrollingDeltas,
+                                        phase: event.phase, momentum: event.momentumPhase)
         }
-        let windowIDs = Set([outline, controls, extendPanel].compactMap { CGWindowID(exactly: $0.windowNumber) })
+        let panels: [NSPanel?] = [outline, controls, extendPanel, livePreview]
+        let windowIDs = Set(panels.compactMap { $0.flatMap { CGWindowID(exactly: $0.windowNumber) } })
         task = Task { [weak self] in
             do {
                 // Give the source application time to regain focus before streaming.
@@ -180,7 +221,7 @@ final class ScrollCaptureSession: NSObject {
                 for try await frame in source.frames {
                     guard let self, !Task.isCancelled else { return }
                     guard self.extensionTask == nil, self.extensionPanel == nil else { continue }
-                    let (update, length, axis, edges, origin) = await self.builder.append(frame)
+                    let (update, length, axis, overlaps, origin) = await self.builder.append(frame)
                     guard !Task.isCancelled else { return }
                     guard self.extensionTask == nil, self.extensionPanel == nil else { continue }
                     if update == .limit {
@@ -192,8 +233,13 @@ final class ScrollCaptureSession: NSObject {
                         self.stop(with: .scrollSourceFailed)
                         return
                     }
-                    self.updateStatus(update, length: length, axis: axis, edges: edges,
+                    // A jump can commit the last small step and lose alignment on the same frame.
+                    let sizeChanged = length != self.lastLength || update == .extended
+                    self.updateStatus(update, length: length, axis: axis, overlaps: overlaps,
                                       origin: origin, frameHeight: frame.height)
+                    if !self.finishing, sizeChanged || self.livePreview?.hasImage == false {
+                        self.scheduleLivePreview()
+                    }
                 }
                 guard let self, !Task.isCancelled else { return }
                 if self.finishing, self.extensionPanel == nil { await self.finishCapture() }
@@ -206,75 +252,189 @@ final class ScrollCaptureSession: NSObject {
         }
     }
 
-    private func updateStatus(_ update: ScrollStitcher.Update, length: Int, axis: ScrollAxis?,
-                              edges: [ScrollVerticalEdge], origin: Int?, frameHeight: Int) {
-        if update == .extended { hasExtension = true }
-        if update == .unaligned {
-            if unalignedSince == nil { unalignedSince = .now }
-        } else {
-            unalignedSince = nil
+    private func scheduleLivePreview() {
+        guard let livePreview, !finishing else { return }
+        livePreviewNeedsUpdate = true
+        guard livePreviewTask == nil else { return }
+        let delay = livePreview.hasImage ? Duration.milliseconds(125) : .zero
+        livePreviewTask = Task { [weak self] in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            guard let self else { return }
+            defer {
+                self.livePreviewTask = nil
+                if self.livePreviewNeedsUpdate, !Task.isCancelled, !self.finishing { self.scheduleLivePreview() }
+            }
+            guard !Task.isCancelled, !self.finishing else { return }
+            self.livePreviewNeedsUpdate = false
+            let panel = self.extensionPanel
+            let selection = panel.map { ScrollStitcher.EdgeSelection(edge: $0.edge, image: $0.image, rows: $0.selectedRows) }
+            guard let thumbnail = await self.builder.thumbnail(maxPixelSize: ScrollLivePreview.maximumThumbnailSize,
+                                                                including: selection),
+                  !Task.isCancelled, !self.finishing, self.extensionPanel === panel else { return }
+            livePreview.update(image: thumbnail.image, fullSize: thumbnail.fullSize)
         }
+    }
+
+    private func updateStatus(_ update: ScrollStitcher.Update, length: Int, axis: ScrollAxis?,
+                              overlaps: [ScrollVerticalEdge: Int], origin: Int?, frameHeight: Int) {
+        if update == .extended { hasExtension = true }
         guard !finishing, extensionTask == nil, extensionPanel == nil else { return }
-        done.isEnabled = hasExtension
-        eligibleEdges = hasExtension && update != .unaligned ? edges.filter {
-            let available = $0 == .top ? visibleFrame.maxY - screenSelection.maxY
-                                      : screenSelection.minY - visibleFrame.minY
+        if done.isEnabled != hasExtension { done.isEnabled = hasExtension }
+        lastPixelsPerPoint = CGFloat(frameHeight) / screenSelection.height
+        extendOverlaps = hasExtension && update != .unaligned ? overlaps.filter { edge, overlap in
+            let available = edge == .top ? visibleFrame.maxY - screenSelection.maxY
+                                         : screenSelection.minY - visibleFrame.minY
             return available >= ScrollExtendButton.height / 2 + ScrollExtendButton.verticalPadding
-        } : []
+                && available * lastPixelsPerPoint >= CGFloat(overlap + 1)
+        } : [:]
         let scrollChanged = origin != lastScrollOrigin || length != lastLength
         lastScrollOrigin = origin
         lastLength = length
-        if let shownAt = extendShownAtOrigin {
-            let pixelsPerPoint = CGFloat(frameHeight) / screenSelection.height
-            let movedAway = update != .unaligned && origin.map { CGFloat(abs($0 - shownAt)) >= 16 * pixelsPerPoint } == true
-            updateExtendDeparture(movedAway)
+        lastFrameAligned = update != .unaligned
+        if shownExtend != nil {
+            checkExtendDeparture()
             return
         }
-        if scrollChanged || pendingExtendEdge.map({ !eligibleEdges.contains($0) }) == true {
-            resetExtendHint()
+        if let pendingExtend {
+            if pendingExtend.precise, scrollChanged {
+                if let origin, lastFrameAligned {
+                    self.pendingExtend?.accountForMovement(to: origin, length: length, pixelsPerPoint: lastPixelsPerPoint)
+                }
+                scheduleExtendHint()
+            } else if !pendingExtend.precise, scrollChanged || extendOverlaps[pendingExtend.position.edge] != 0 {
+                resetExtendHint()
+            }
         }
-        if let unalignedSince, unalignedSince.duration(to: .now) >= .milliseconds(350) {
-            setStatus(.scrollUnaligned)
-        } else if hasExtension {
+        if update == .unaligned {
+            // ScreenCaptureKit can stop delivering complete frames as soon as the page settles.
+            guard unalignedWarning == nil, currentStatus?.key != .scrollUnaligned else { return }
+            unalignedWarning = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, let self else { return }
+                self.unalignedWarning = nil
+                self.setStatus(.scrollUnaligned)
+            }
+        } else {
+            unalignedWarning?.cancel()
+            unalignedWarning = nil
+        }
+        if hasExtension {
             setStatus(axis == .horizontal ? .scrollProgressWide : .scrollProgress, length: length)
         } else {
             setStatus(.scrollReady)
         }
     }
 
-    private func updateExtendDeparture(_ movedAway: Bool) {
-        guard movedAway else {
-            extendDepartureTask?.cancel()
-            extendDepartureTask = nil
+    private func checkExtendDeparture() {
+        guard let shownExtend else { return }
+        let settlingDelay: Duration = .milliseconds(500)
+        guard let origin = lastScrollOrigin, lastFrameAligned else {
+            // A scrollbar jump can leave no overlap with the last stitched frame.
+            updateExtendDeparture(after: settlingDelay)
             return
         }
-        guard extendDepartureTask == nil else { return }
-        extendDepartureTask = Task { [weak self] in
-            // Wait for the next frames to distinguish scrolling away from a brief bounce.
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled, let self else { return }
-            self.resetExtendHint()
-            self.setStatus(.scrollProgress, length: self.lastLength)
+        let backwards = CGFloat(-shownExtend.advance(to: origin))
+        let threshold = 16 * lastPixelsPerPoint
+        if backwards >= threshold {
+            // Give a retreat without a wheel event time to settle after an elastic bounce.
+            updateExtendDeparture(after: departureDistance >= 4 ? .milliseconds(180) : settlingDelay)
+        } else if lastLength > shownExtend.length && backwards <= -threshold {
+            updateExtendDeparture(after: .milliseconds(180))
+        } else {
+            cancelExtendDeparture()
         }
     }
 
-    func observeVerticalScroll(_ delta: CGFloat, at point: CGPoint) {
-        guard !finishing, extensionTask == nil, extensionPanel == nil, screenSelection.contains(point) else { return }
-        guard delta != 0, !extendPanel.isVisible else { return }
+    private func updateExtendDeparture(after delay: Duration) {
+        let deadline = ContinuousClock.now + delay
+        if let extendDeparture, extendDeparture.deadline <= deadline { return }
+        cancelExtendDeparture()
+        let task = Task { [weak self] in
+            try? await Task.sleep(until: deadline, clock: .continuous)
+            guard !Task.isCancelled, let self else { return }
+            self.resetExtendHint()
+            if self.lastFrameAligned { self.setStatus(.scrollProgress, length: self.lastLength) }
+            else { self.setStatus(.scrollUnaligned) }
+        }
+        extendDeparture = (deadline, task)
+    }
+
+    private func cancelExtendDeparture() {
+        extendDeparture?.task.cancel()
+        extendDeparture = nil
+    }
+
+    func observeVerticalScroll(_ delta: CGFloat, at point: CGPoint, precise: Bool = false,
+                               phase: NSEvent.Phase = [], momentum: NSEvent.Phase = []) {
+        guard !finishing, extensionTask == nil, extensionPanel == nil else { return }
+        let inertial = !momentum.isEmpty
+        if inertial {
+            // Momentum belongs to the view that received the gesture, even after the pointer moves.
+            guard trackpadDirection != nil else { return }
+        } else if !screenSelection.contains(point) {
+            if phase.contains(.began) { trackpadDirection = nil }
+            return
+        }
+        if phase.contains(.cancelled) {
+            trackpadDirection = nil
+            if pendingExtend?.precise == true { resetExtendHint() }
+            return
+        }
+        if phase.contains(.ended) || momentum.contains(.ended) {
+            if inertial { trackpadDirection = nil }
+            if pendingExtend?.precise == true { scheduleExtendHint() }
+            return
+        }
         let edge: ScrollVerticalEdge = delta > 0 ? .top : .bottom
-        if let pendingExtendEdge, pendingExtendEdge != edge { resetExtendHint() }
-        guard eligibleEdges.contains(edge), extendHintTask == nil else { return }
-        pendingExtendEdge = edge
+        if inertial, delta == 0 || edge != trackpadDirection || shownExtend != nil {
+            if pendingExtend?.precise == true { scheduleExtendHint() }
+            return
+        }
+        guard delta != 0, !phase.contains(.mayBegin) else { return }
+        if let shownExtend {
+            if edge != shownExtend.edge {
+                departureDistance += precise ? abs(delta) : 4
+            } else if !precise || abs(delta) >= 3 {
+                departureDistance = 0
+            }
+            checkExtendDeparture()
+            return
+        }
+        let preciseScroll = precise || inertial
+        if let pendingExtend, pendingExtend.position.edge != edge || pendingExtend.precise != preciseScroll {
+            // Ignore a tiny reverse delta from the same trackpad gesture.
+            if preciseScroll, pendingExtend.precise, !phase.contains(.began), abs(delta) < 3 { return }
+            resetExtendHint()
+        }
+        if preciseScroll, !inertial { trackpadDirection = edge }
+        if pendingExtend == nil {
+            guard extendOverlaps[edge] == 0, let origin = lastScrollOrigin else { return }
+            pendingExtend = ExtendAttempt(position: ExtendPosition(edge: edge, origin: origin, length: lastLength),
+                                          precise: preciseScroll, distance: 0)
+        }
+        pendingExtend?.distance += abs(delta)
+        if preciseScroll || extendHintTask == nil { scheduleExtendHint() }
+    }
+
+    private func scheduleExtendHint() {
+        guard let pendingExtend else { return }
+        let delay: Duration = pendingExtend.precise ? .milliseconds(250) : .milliseconds(120)
+        extendHintTask?.cancel()
         extendHintTask = Task { [weak self] in
-            // Allow the capture stream to report movement caused by this wheel event.
-            try? await Task.sleep(for: .milliseconds(120))
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self else { return }
             self.extendHintTask = nil
-            self.pendingExtendEdge = nil
-            guard self.eligibleEdges.contains(edge), !self.finishing, self.extensionTask == nil, self.extensionPanel == nil,
-                  let origin = self.lastScrollOrigin else { return }
-            self.extendShownAtOrigin = origin
-            self.shownExtendEdge = edge
+            self.pendingExtend = nil
+            let position = pendingExtend.position
+            let edge = position.edge
+            guard !pendingExtend.precise || pendingExtend.distance >= 4,
+                  !self.finishing, self.extensionTask == nil, self.extensionPanel == nil,
+                  let overlap = self.extendOverlaps[edge], let origin = self.lastScrollOrigin else { return }
+            let atEdge = overlap == 0 && origin == position.origin && self.lastLength == position.length
+            // A precise gesture can leave the resting viewport behind the stitched frontier.
+            let rebounded = pendingExtend.precise && overlap > 0 && position.advance(to: origin) <= -overlap
+            guard atEdge || rebounded else { return }
+            self.shownExtend = ExtendPosition(edge: edge, origin: origin, length: self.lastLength)
             self.configureExtendButton(at: edge, confirming: false)
             self.positionExtendButton(at: edge == .top ? self.screenSelection.maxY : self.screenSelection.minY)
             self.setStatus(edge == .top ? .scrollTopReached : .scrollBottomReached)
@@ -312,8 +472,8 @@ final class ScrollCaptureSession: NSObject {
 
     private func setExtendVisible(_ visible: Bool) {
         if !visible {
-            extendShownAtOrigin = nil
-            shownExtendEdge = nil
+            shownExtend = nil
+            departureDistance = 0
         }
         guard extendPanel.isVisible != visible else { return }
         if visible {
@@ -328,13 +488,15 @@ final class ScrollCaptureSession: NSObject {
     private func resetExtendHint() {
         extendHintTask?.cancel()
         extendHintTask = nil
-        pendingExtendEdge = nil
-        extendDepartureTask?.cancel()
-        extendDepartureTask = nil
+        pendingExtend = nil
+        trackpadDirection = nil
+        cancelExtendDeparture()
         setExtendVisible(false)
     }
 
     private func stopObservingScroll() {
+        unalignedWarning?.cancel()
+        unalignedWarning = nil
         resetExtendHint()
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
         scrollMonitor = nil
@@ -348,6 +510,8 @@ final class ScrollCaptureSession: NSObject {
         extensionPanel = nil
         finishTask?.cancel()
         task?.cancel()
+        livePreviewTask?.cancel()
+        livePreview?.orderOut(nil)
         source?.finishFrames()
         task = nil
         controls.orderOut(nil)
@@ -363,11 +527,10 @@ final class ScrollCaptureSession: NSObject {
 
     @objc private func toggleExtension() {
         if extensionPanel != nil { confirmExtension(); return }
-        guard !finishing, extensionTask == nil, let source, let edge = shownExtendEdge else { return }
+        guard !finishing, extensionTask == nil, let source, let edge = shownExtend?.edge else { return }
         extendHintTask?.cancel()
         extendHintTask = nil
-        extendDepartureTask?.cancel()
-        extendDepartureTask = nil
+        cancelExtendDeparture()
         extendButton.stopAttentionPulse()
         extendButton.isEnabled = false
         done.isEnabled = false
@@ -376,27 +539,34 @@ final class ScrollCaptureSession: NSObject {
             guard let self else { return }
             let image = try? await source.captureEdge(edge, through: displayY)
             guard !Task.isCancelled else { return }
-            let rows = if let image { await builder.prepareExtension(at: edge, from: image) } else { 0 }
+            let extensionSize: (rows: Int, overlap: Int)? = if let image {
+                await builder.prepareExtension(at: edge, from: image)
+            } else { nil }
             guard !Task.isCancelled else { return }
             extensionTask = nil
-            guard let image, rows > 0 else {
+            scheduleLivePreview()
+            guard let image, let extensionSize else {
                 extendButton.isEnabled = true
                 done.isEnabled = hasExtension
                 if stoppedMessage != nil { setExtendVisible(false) }
                 setStatus(stoppedMessage ?? (edge == .top ? .scrollTopUnavailable : .scrollBottomUnavailable))
                 return
             }
-            let panel = ScrollExtensionPanel(image: image, extraRows: rows, at: edge,
+            let panel = ScrollExtensionPanel(image: image, extraRows: extensionSize.rows,
+                                             overlapRows: extensionSize.overlap, at: edge,
                                              selection: screenSelection, strings: strings)
             panel.onConfirm = { [weak self] in self?.confirmExtension() }
             panel.onCancel = { [weak self] in self?.leaveExtension() }
-            panel.onSelectionMoved = { [weak self] edgeY in self?.positionExtendButton(at: edgeY) }
+            panel.onSelectionMoved = { [weak self] edgeY in
+                self?.positionExtendButton(at: edgeY)
+                self?.scheduleLivePreview()
+            }
             extensionPanel = panel
             let moveSelection: (NSEvent) -> Void = { [weak panel] in panel?.moveSelection(with: $0) }
             controls.onWheel = moveSelection
             extendPanel.onWheel = moveSelection
             configureExtendButton(at: edge, confirming: true)
-            positionExtendButton(at: edge == .top ? screenSelection.maxY : screenSelection.minY)
+            positionExtendButton(at: panel.selectionEdgeY)
             extendButton.isEnabled = true
             setDoneLabel(.scrollBottomApply)
             done.isEnabled = true
@@ -413,6 +583,7 @@ final class ScrollCaptureSession: NSObject {
         extensionTask = nil
         extensionPanel?.orderOut(nil)
         extensionPanel = nil
+        scheduleLivePreview()
         controls.onWheel = nil
         extendPanel.onWheel = nil
         outline.orderFrontRegardless()
@@ -429,17 +600,22 @@ final class ScrollCaptureSession: NSObject {
 
     private func confirmExtension() {
         guard !finishing, let panel = extensionPanel else { return }
+        let selectedRows = panel.selectedRows
         finishing = true
         done.isEnabled = false
         setExtendVisible(false)
         setStatus(.scrollFinishing)
         extensionTask = Task { [weak self] in
             guard let self else { return }
-            let update = await builder.extendEdge(panel.edge, from: panel.image, rows: panel.selectedRows)
+            let update = await builder.extendEdge(panel.edge, from: panel.image, rows: selectedRows)
             guard !Task.isCancelled else { return }
             let message: UIKey? = update == .limit ? .scrollLimit : (update == .unaligned ? .scrollPartial : nil)
             task?.cancel()
             source?.finishFrames()
+            if let livePreview, let thumbnail = await builder.thumbnail(maxPixelSize: ScrollLivePreview.maximumThumbnailSize),
+               !Task.isCancelled {
+                livePreview.update(image: thumbnail.image, fullSize: thumbnail.fullSize)
+            }
             await presentResult(message: message)
             extensionTask = nil
         }
@@ -495,19 +671,24 @@ final class ScrollCaptureSession: NSObject {
             return
         }
         let window = ScrollCapturePreview(image: image, axis: axis, screenFrame: screenFrame, strings: strings, message: message)
-        window.onCancel = { [weak self] in
-            guard let self, !self.exportCommitted else { return }
-            self.finish()
-        }
+        window.onCancel = { [weak self] in self?.finish() }
         window.onExport = { [weak self] destination, rendered in self?.export(rendered, to: destination) }
         preview = window
-        cancelHotKey = nil
+        livePreviewTask?.cancel()
         stopObservingScroll()
         controls.orderOut(nil)
         outline.orderOut(nil)
         extensionPanel?.orderOut(nil)
         extensionPanel = nil
-        window.present()
+        if livePreview?.expand(to: window.frame, completion: { [weak self, weak window] in
+            guard let self, let window, self.preview === window else { return }
+            self.cancelHotKey = nil
+            window.present(replacing: self.livePreview)
+        }) != true {
+            cancelHotKey = nil
+            livePreview?.orderOut(nil)
+            window.present()
+        }
     }
 
     private func export(_ image: CGImage, to destination: CaptureView.Destination) {
@@ -515,7 +696,7 @@ final class ScrollCaptureSession: NSObject {
         preview.isExporting = true
         task = Task { [weak self, weak preview] in
             let result = await Task.detached(priority: .userInitiated) {
-                Result { try PreparedCaptureExport.make(image: image, destination: destination) }
+                Result { try PreparedCaptureExport.make(image: image, destination: destination, eagerTIFF: false) }
             }.value
             guard let self, let preview, !Task.isCancelled else { return }
             defer { preview.isExporting = false }
@@ -528,7 +709,7 @@ final class ScrollCaptureSession: NSObject {
             }
             switch destination {
             case .clipboard:
-                guard ClipboardImage.write(png: prepared.png, tiff: prepared.tiff, to: .general) else {
+                guard ClipboardImage.writeWithDeferredTIFF(png: prepared.png, to: self.pasteboard) else {
                     preview.showStatus(self.strings(.clipboardError))
                     return
                 }
@@ -536,10 +717,7 @@ final class ScrollCaptureSession: NSObject {
                 do { try prepared.download?.commit() }
                 catch { preview.showStatus(self.strings(.downloadError)); return }
             }
-            self.exportCommitted = true
-            await self.record(prepared.png)
-            self.exportCommitted = false
-            guard !Task.isCancelled else { return }
+            self.record(prepared.png)
             let confirmationFrame = destination == .downloads ? preview.saveButtonScreenFrame : nil
             self.finish()
             if let confirmationFrame { SaveConfirmation.show(at: confirmationFrame) }
@@ -547,9 +725,14 @@ final class ScrollCaptureSession: NSObject {
     }
 
     private func setStatus(_ key: UIKey, length: Int? = nil) {
-        let message = length.map { strings(key, $0) } ?? strings(key)
-        guard status.stringValue != message else { return }
-        status.stringValue = message
+        let sameStatus = currentStatus?.key == key
+        if sameStatus, currentStatus?.length == length { return }
+        currentStatus = (key, length)
+        status.stringValue = length.map { strings(key, $0) } ?? strings(key)
+        // Progress reserves space for the longest number. Updating just the
+        // digits should not resize the panel or recreate its shadow on each frame.
+        if sameStatus, length != nil, let size = status.cell?.cellSize,
+           size.width <= status.bounds.width, ceil(size.height) == status.bounds.height { return }
         layoutControls(for: key)
     }
 
@@ -567,23 +750,25 @@ final class ScrollCaptureSession: NSObject {
             || key == .scrollBottomInstructions || (key == .scrollFinishing && extensionPanel != nil)
         let messages = anchorToProgress
             ? [strings(.scrollProgress, ScrollStitcher.maximumLength), strings(.scrollBottomReached), strings(.scrollTopReached)]
-            : [status.stringValue]
-        let font = status.font ?? NSFont.systemFont(ofSize: 11)
-        let preferredTextWidth = ceil(messages.map {
-            ($0 as NSString).size(withAttributes: [.font: font]).width
-        }.max() ?? 0) + 4
+            : [key == .scrollProgressWide ? strings(key, ScrollStitcher.maximumLength) : status.stringValue]
+        // Measure the actual wrapping cell, including its internal margins.
+        guard let sizingCell = status.cell?.copy() as? NSTextFieldCell else { return }
+        let preferredTextWidth = ceil(messages.map { message in
+            sizingCell.stringValue = message
+            return sizingCell.cellSize.width
+        }.max() ?? 0)
         let textWidth = min(preferredTextWidth, max(1, maxWidth - actionsWidth - 3 * inset))
         let textBounds = CGRect(x: 0, y: 0, width: textWidth, height: 200)
         let textHeight = ceil(status.cell?.cellSize(forBounds: textBounds).height ?? 14)
-        let sizingCell = status.cell?.copy() as? NSTextFieldCell
         let heightSamples = anchorToProgress ? messages + [strings(.scrollBottomInstructions)] : messages
         let reservedTextHeight = heightSamples.reduce(textHeight) { height, message in
-            sizingCell?.stringValue = message
-            return max(height, ceil(sizingCell?.cellSize(forBounds: textBounds).height ?? 0))
+            sizingCell.stringValue = message
+            return max(height, ceil(sizingCell.cellSize(forBounds: textBounds).height))
         }
         let size = CGSize(width: textWidth + actionsWidth + 3 * inset,
                           height: max(buttonHeight, reservedTextHeight) + 12)
-        let surfaceFrame = Self.controlsFrame(size: size, selection: screenSelection, visible: visibleFrame)
+        let surfaceFrame = Self.controlsFrame(size: size, selection: screenSelection, visible: visibleFrame,
+                                              avoiding: livePreview?.frame)
         let windowFrame = surfaceFrame.insetBy(dx: -shadowInset, dy: -shadowInset)
         if controls.frame != windowFrame { controls.setFrame(windowFrame, display: false, animate: false) }
         tray.frame = backing.bounds.insetBy(dx: shadowInset, dy: shadowInset)
@@ -598,21 +783,41 @@ final class ScrollCaptureSession: NSObject {
         done.frame = CGRect(x: size.width - inset - iconWidth, y: buttonY, width: iconWidth, height: buttonHeight)
     }
 
-    private static func controlsFrame(size: CGSize, selection: CGRect, visible: CGRect) -> CGRect {
+    static func controlsFrame(size: CGSize, selection: CGRect, visible: CGRect,
+                              avoiding preview: CGRect? = nil) -> CGRect {
         let shadowInset = KlikTheme.panelShadowInset
         let bounds = visible.insetBy(dx: shadowInset, dy: shadowInset)
         let gap = shadowInset + 2
         let rightAligned = min(bounds.maxX - size.width, max(bounds.minX, selection.maxX - size.width))
         let topAligned = min(bounds.maxY - size.height, max(bounds.minY, selection.maxY - size.height))
-        let candidates = [
+        let fallback = CGPoint(x: rightAligned, y: bounds.maxY - size.height)
+        var candidates = [
             CGPoint(x: rightAligned, y: selection.minY - size.height - gap),
             CGPoint(x: rightAligned, y: selection.maxY + gap),
             CGPoint(x: selection.maxX + gap, y: topAligned),
             CGPoint(x: selection.minX - size.width - gap, y: topAligned)
         ]
-        let origin = candidates.first { bounds.contains(CGRect(origin: $0, size: size)) }
-            ?? CGPoint(x: rightAligned, y: bounds.maxY - size.height)
-        return CGRect(origin: origin, size: size)
+        if let preview {
+            // Full-height selections can leave room on just one side. Stack
+            // the controls below the thumbnail when both need that space.
+            let below = preview.minY - gap - size.height
+            candidates.append(CGPoint(x: selection.maxX + gap, y: below))
+            candidates.append(CGPoint(x: selection.minX - size.width - gap, y: below))
+            // On a narrow display the tray may have to sit over the selection.
+            // Prefer the top edge, then the bottom corner on the thumbnail's side.
+            candidates.append(fallback)
+            candidates.append(CGPoint(x: preview.minX - gap - size.width, y: fallback.y))
+            candidates.append(CGPoint(x: preview.maxX + gap, y: fallback.y))
+            let corner = preview.midX < bounds.midX ? bounds.minX : bounds.maxX - size.width
+            candidates.append(CGPoint(x: corner, y: bounds.minY))
+        }
+        for origin in candidates {
+            let surface = CGRect(origin: origin, size: size)
+            guard bounds.contains(surface) else { continue }
+            if let preview, surface.insetBy(dx: -shadowInset, dy: -shadowInset).intersects(preview) { continue }
+            return surface
+        }
+        return CGRect(origin: fallback, size: size)
     }
 }
 
@@ -734,19 +939,22 @@ private final class ScrollExtensionPanel: NSPanel {
     var onCancel: (() -> Void)?
     var onSelectionMoved: ((CGFloat) -> Void)?
     var selectedRows: Int { canvas.selectedRows }
+    var selectionEdgeY: CGFloat { frame.maxY - canvas.selectionEdgeY }
     func moveSelection(with event: NSEvent) { canvas.scrollWheel(with: event) }
     func revealMask() { canvas.revealMask() }
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    init(image: CGImage, extraRows: Int, at edge: ScrollVerticalEdge, selection: CGRect, strings: AppStrings) {
+    init(image: CGImage, extraRows: Int, overlapRows: Int, at edge: ScrollVerticalEdge,
+         selection: CGRect, strings: AppStrings) {
         self.image = image
         self.edge = edge
-        let scale = CGFloat(image.height - extraRows) / selection.height
-        let extraHeight = CGFloat(extraRows) / scale
+        let totalExtraRows = extraRows + overlapRows
+        let scale = CGFloat(image.height - totalExtraRows) / selection.height
+        let extraHeight = CGFloat(totalExtraRows) / scale
         let frame = CGRect(x: selection.minX, y: selection.minY - (edge == .bottom ? extraHeight : 0),
                            width: selection.width, height: selection.height + extraHeight)
-        canvas = ScrollExtensionView(image: image, extraRows: extraRows, at: edge,
+        canvas = ScrollExtensionView(image: image, extraRows: extraRows, overlapRows: overlapRows, at: edge,
                                      frame: CGRect(origin: .zero, size: frame.size))
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         title = strings(edge == .top ? .scrollTopStart : .scrollBottomStart)
@@ -781,23 +989,27 @@ private final class ScrollExtensionView: NSView {
     private let image: NSImage
     private let dimming = ScrollExtensionDimmingView()
     private let totalRows: Int
-    private let extraRows: Int
+    private let viewportRows: Int
+    private let offsets: ClosedRange<Int>
     private let edge: ScrollVerticalEdge
-    private var offset: CGFloat = 0
+    private var offset: CGFloat
     var onConfirm: (() -> Void)?
     var onSelectionMoved: ((CGFloat) -> Void)?
     var selectedRows: Int {
         let offsetRows = Int(offset.rounded())
-        return edge == .top ? extraRows - offsetRows : offsetRows
+        return edge == .top ? offsets.upperBound - offsetRows : offsetRows - offsets.lowerBound
     }
+    var selectionEdgeY: CGFloat { edge == .top ? selection.minY : selection.maxY }
     override var isFlipped: Bool { true }
 
-    init(image: CGImage, extraRows: Int, at edge: ScrollVerticalEdge, frame: CGRect) {
+    init(image: CGImage, extraRows: Int, overlapRows: Int, at edge: ScrollVerticalEdge, frame: CGRect) {
         self.image = NSImage(cgImage: image, size: frame.size)
         totalRows = image.height
-        self.extraRows = extraRows
+        viewportRows = image.height - extraRows - overlapRows
         self.edge = edge
-        offset = edge == .top ? CGFloat(extraRows) : 0
+        let firstOffset = edge == .bottom ? overlapRows : 0
+        offsets = firstOffset...(firstOffset + extraRows)
+        offset = CGFloat(edge == .top ? offsets.upperBound : offsets.lowerBound)
         super.init(frame: frame)
         identifier = NSUserInterfaceItemIdentifier("scrollExtensionSelection")
         dimming.frame = bounds
@@ -823,17 +1035,18 @@ private final class ScrollExtensionView: NSView {
     override func scrollWheel(with event: NSEvent) {
         let points = event.scrollingDeltaY * (event.hasPreciseScrollingDeltas ? 1 : 10)
         let previousRows = selectedRows
-        offset = min(CGFloat(extraRows), max(0, offset - points * CGFloat(totalRows) / bounds.height))
+        let nextOffset = offset - points * CGFloat(totalRows) / bounds.height
+        offset = min(CGFloat(offsets.upperBound), max(CGFloat(offsets.lowerBound), nextOffset))
         guard selectedRows != previousRows else { return }
         dimming.selection = selection
         needsDisplay = true
-        onSelectionMoved?(edge == .top ? selection.minY : selection.maxY)
+        onSelectionMoved?(selectionEdgeY)
     }
 
     private var selection: CGRect {
         let pointsPerRow = bounds.height / CGFloat(totalRows)
         return CGRect(x: 0, y: offset.rounded() * pointsPerRow, width: bounds.width,
-                      height: CGFloat(totalRows - extraRows) * pointsPerRow)
+                      height: CGFloat(viewportRows) * pointsPerRow)
     }
 
     override func mouseDown(with event: NSEvent) {

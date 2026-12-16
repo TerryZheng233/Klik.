@@ -3,6 +3,55 @@ import XCTest
 @testable import Klik
 
 final class CaptureHistoryTests: XCTestCase {
+    func testCleanupIgnoresLookalikeFilesDirectoriesAndLinks() throws {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        let history = CaptureHistory(directory: folder)
+        func lookalike() -> URL {
+            folder.appendingPathComponent("capture-00001790000000000000-\(UUID().uuidString).png")
+        }
+        let notes = folder.appendingPathComponent("capture-notes.png")
+        let directory = lookalike()
+        let link = lookalike()
+        try Data([1]).write(to: notes)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        let nested = directory.appendingPathComponent("keep.txt")
+        try Data([2]).write(to: nested)
+        try files.createSymbolicLink(at: link, withDestinationURL: notes)
+        XCTAssertTrue(try history.entries().isEmpty)
+        XCTAssertThrowsError(try history.remove(notes))
+
+        history.limit = 1
+        try history.record(Data([3]))
+        try history.record(Data([4]))
+        let entries = try history.entries()
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(entries.first)), Data([4]))
+        try history.clear()
+        XCTAssertEqual(try Data(contentsOf: notes), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: nested), Data([2]))
+        XCTAssertEqual(try files.destinationOfSymbolicLink(atPath: link.path), notes.path)
+    }
+
+    func testQueuedRecordStaysDiscardedAfterClearOrTurningHistoryOff() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = CaptureHistory(directory: directory)
+        let previous = try XCTUnwrap(history.prepareRecord(Data([1])))
+        try history.clear()
+        try history.record(previous)
+        let queued = try XCTUnwrap(history.prepareRecord(Data([2])))
+        history.limit = 0
+        XCTAssertNil(history.prepareRecord(Data([3])))
+        history.limit = 5
+        try history.record(queued)
+        XCTAssertTrue(try history.entries().isEmpty)
+        try history.record(Data([4]))
+        XCTAssertEqual(try history.entries().count, 1)
+    }
+
     func testHistoryPersistsRespectsLimitAndClearsOnlyItsOwnFiles() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KlikHistoryTest-\(UUID().uuidString)", isDirectory: true)
@@ -69,9 +118,10 @@ final class CaptureHistoryTests: XCTestCase {
         for (language, today, yesterday) in [(InterfaceLanguage.english, "Today", "Yesterday"),
                                              (.simplifiedChinese, "今天", "昨天")] {
             let strings = AppStrings(language: language)
-            XCTAssertTrue(HistoryDateFormatter.label(for: url(daysAgo: 0), strings: strings, now: now, calendar: calendar).hasPrefix(today))
-            XCTAssertTrue(HistoryDateFormatter.label(for: url(daysAgo: 1), strings: strings, now: now, calendar: calendar).hasPrefix(yesterday))
-            let older = HistoryDateFormatter.label(for: url(daysAgo: 2), strings: strings, now: now, calendar: calendar)
+            let dates = HistoryDateFormatter(strings: strings, now: now, calendar: calendar)
+            XCTAssertTrue(dates.label(for: url(daysAgo: 0)).hasPrefix(today))
+            XCTAssertTrue(dates.label(for: url(daysAgo: 1)).hasPrefix(yesterday))
+            let older = dates.label(for: url(daysAgo: 2))
             XCTAssertFalse(older.hasPrefix(today))
             XCTAssertFalse(older.hasPrefix(yesterday))
         }

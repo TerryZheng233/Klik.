@@ -2,6 +2,26 @@
 
 Changes are listed newest first. / 按版本从新到旧记录。
 
+## 0.1.24 — 2026-12-17
+
+**English**
+
+- Pixelation and the soft brush now sample only the selected area. They leave solid covers intact, whichever tool you use first.
+- Undoing or redoing an annotation keeps the current screenshot area. You can still undo a crop in a scrolling screenshot.
+- Copying a recent screenshot now finishes even if you close the menu straight away. If you copy something else in the meantime, the newer item wins. You can also save a PNG from the list or preview.
+- The Copy Text button now follows your edits, including when you clear the recognised text, mark up the image and type again.
+- A live thumbnail shows the stitched image and its dimensions when there is room beside the selection. Scrolling capture handles trackpad bounce and small movements more reliably.
+- Fixed a system beep when holding Space during window capture. Pressing Enter while a window is loading now copies it once it is ready.
+
+**简体中文**
+
+- 像素马赛克和柔和笔刷只从选区内取色。无论先后顺序，都不会带出纯色遮盖下的底图，也不会改变遮盖颜色。
+- 撤销或重做标注时保留当前截图范围。长图预览中的裁剪仍可撤销。
+- 从最近截图复制图片时，即使马上关闭菜单，复制也会继续。如果期间又复制了其他内容，剪贴板会保留较新的内容。现在也能从列表或预览直接保存 PNG。
+- 「复制文字」按钮随编辑内容更新。清空识别结果、给图片打码后重新输入文字，也能正常复制。
+- 滚动截图时，选区周围有足够空间就会显示实时缩略图和拼接尺寸。触控板回弹和小幅滚动时，拼接更稳定。
+- 修复了按住空格截取窗口时可能出现的系统提示音。窗口加载期间按下 Enter，加载完成后会自动复制一次。
+
 ## 0.1.23 — 2026-11-13
 
 **English**

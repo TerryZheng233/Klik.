@@ -1,6 +1,6 @@
 import CoreGraphics
 
-enum ScrollVerticalEdge: CaseIterable {
+enum ScrollVerticalEdge: CaseIterable, Sendable {
     case top, bottom
 }
 
@@ -21,6 +21,12 @@ enum ScrollAxis: CaseIterable {
 struct ScrollStitcher {
     enum Update: Equatable {
         case waiting, extended, unaligned, limit
+    }
+
+    struct EdgeSelection: Sendable {
+        let edge: ScrollVerticalEdge
+        let image: CGImage
+        let rows: Int
     }
 
     private struct Frame {
@@ -44,6 +50,7 @@ struct ScrollStitcher {
     static let maximumLength = 30_000
 
     private var firstImage: CGImage?
+    private var latest: (image: CGImage, update: Update)?
     private var startingSamples: [ScrollAxis: ScrollAlignment.Frame] = [:]
     private var tracking: Frame?
     private var leading: Frame?
@@ -53,9 +60,10 @@ struct ScrollStitcher {
     private var pending: PendingEdge?
     private(set) var axis: ScrollAxis?
     var scrollOrigin: Int? { pending?.frame.origin ?? tracking?.origin }
-    func isAtEdge(_ edge: ScrollVerticalEdge) -> Bool {
-        guard axis == .vertical, let tracking, let boundary = edge == .top ? leading : trailing else { return false }
-        return tracking.origin == boundary.origin
+    func extensionOverlap(at edge: ScrollVerticalEdge) -> Int? {
+        guard axis == .vertical, let origin = scrollOrigin,
+              let boundary = edge == .top ? leading : trailing else { return nil }
+        return max(0, edge == .top ? origin - boundary.origin : boundary.origin - origin)
     }
     var length: Int {
         guard let first = strips.first, let last = strips.last else { return firstImage?.height ?? 0 }
@@ -63,6 +71,22 @@ struct ScrollStitcher {
     }
 
     mutating func append(_ image: CGImage, final: Bool = false) -> Update {
+        // ScrollFrameCopyCache reuses the same immutable image for identical
+        // frames. Still report lost alignment, and always flush small steps on Done.
+        if !final, let latest, image === latest.image {
+            return latest.update == .extended ? .waiting : latest.update
+        }
+        let update = process(image, final: final)
+        latest = (image, update)
+        return update
+    }
+
+    mutating func commitLatest() -> Update {
+        guard let latest else { return .waiting }
+        return append(latest.image, final: true)
+    }
+
+    private mutating func process(_ image: CGImage, final: Bool) -> Update {
         if let axis, let tracking {
             if final, pending != nil { return commitPending(before: image, axis: axis, final: true) }
             guard let first = strips.first, let last = strips.last,
@@ -73,8 +97,15 @@ struct ScrollStitcher {
             let registration: ScrollAlignment.Registration
             let origin: Int
             switch ScrollAlignment.match(tracking.samples, samples) {
-            case .stationary: return pending == nil ? .waiting : commitPending(axis: axis)
-            case .unaligned: return pending == nil ? .unaligned : commitPending(axis: axis)
+            case .stationary:
+                guard pending != nil else { return .waiting }
+                // The viewport bounced exactly back to the last tracked frame.
+                // Keep the peak in the stitched image, but track the resting point.
+                let update = commitPending(axis: axis)
+                self.tracking = tracking
+                return update
+            case .unaligned:
+                return pending == nil ? .unaligned : commitPending(before: image, axis: axis, final: final)
             case .aligned(let match):
                 registration = match
                 origin = tracking.origin + match.offset
@@ -164,7 +195,7 @@ struct ScrollStitcher {
         self.pending = nil
         let saved = extend(with: pending.image, frame: pending.frame, seam: pending.seam, axis: axis, final: true)
         guard saved == .extended, let image else { return saved }
-        let update = append(image, final: final)
+        let update = process(image, final: final)
         return update == .waiting ? .extended : update
     }
 
@@ -224,23 +255,32 @@ struct ScrollStitcher {
 
     func availableRows(at edge: ScrollVerticalEdge, from image: CGImage) -> Int {
         let extraRows = image.height - viewportLength
-        let overlapStart = edge == .top ? extraRows : 0
-        guard isAtEdge(edge), let boundary = edge == .top ? leading : trailing,
-              image.width == strips.first?.image.width, extraRows > 0,
-              let overlap = ScrollAxis.vertical.crop(image, from: overlapStart, to: overlapStart + viewportLength),
-              let samples = ScrollAlignment.Frame(overlap, axis: .vertical) else { return 0 }
-        if case .stationary = ScrollAlignment.match(boundary.samples, samples) { return extraRows }
+        let viewportStart = edge == .top ? extraRows : 0
+        guard pending == nil, let tracking, let overlap = extensionOverlap(at: edge),
+              image.width == strips.first?.image.width, extraRows > overlap,
+              let viewport = ScrollAxis.vertical.crop(image, from: viewportStart, to: viewportStart + viewportLength),
+              let samples = ScrollAlignment.Frame(viewport, axis: .vertical) else { return 0 }
+        if case .stationary = ScrollAlignment.match(tracking.samples, samples) { return extraRows - overlap }
         return 0
     }
 
     mutating func extendEdge(_ edge: ScrollVerticalEdge, from image: CGImage, extraRows: Int) -> Update {
         guard extraRows > 0 else { return .waiting }
-        guard let first = strips.first, let last = strips.last,
-              extraRows <= availableRows(at: edge, from: image) else { return .unaligned }
+        guard extraRows <= availableRows(at: edge, from: image) else { return .unaligned }
+        return appendExtension(edge, from: image, extraRows: extraRows, copyPixels: true)
+    }
+
+    private mutating func appendExtension(_ edge: ScrollVerticalEdge, from image: CGImage,
+                                          extraRows: Int, copyPixels: Bool) -> Update {
+        guard pending == nil, let overlap = extensionOverlap(at: edge),
+              let first = strips.first, let last = strips.last,
+              image.width == first.image.width, extraRows <= image.height - viewportLength - overlap else { return .unaligned }
         let newLength = length + extraRows
         guard newLength <= Self.maximumLength, newLength <= Self.maximumPixels / image.width else { return .limit }
-        let start = edge == .top ? image.height - viewportLength - extraRows : viewportLength
-        guard let segment = Self.copy(ScrollAxis.vertical.crop(image, from: start, to: start + extraRows)) else { return .limit }
+        // The expanded frame can include rows already stitched during the elastic overshoot.
+        let start = edge == .top ? image.height - viewportLength - overlap - extraRows : viewportLength + overlap
+        guard let crop = ScrollAxis.vertical.crop(image, from: start, to: start + extraRows),
+              let segment = copyPixels ? Self.copy(crop) : crop else { return .limit }
         switch edge {
         case .top:
             strips.insert(Strip(origin: first.origin - extraRows, end: first.origin, image: segment), at: 0)
@@ -250,17 +290,47 @@ struct ScrollStitcher {
         return .extended
     }
 
-    func render() -> CGImage? {
-        guard let axis, let first = strips.first else { return firstImage }
-        if strips.count == 1 { return first.image }
+    func thumbnail(maxPixelSize: Int, including selection: EdgeSelection?) -> (image: CGImage, fullSize: CGSize)? {
+        var preview = self
+        if let selection, selection.rows > 0 {
+            // The edge was matched when Extend opened. Borrow its crop for this thumbnail only.
+            _ = preview.appendExtension(selection.edge, from: selection.image, extraRows: selection.rows, copyPixels: false)
+        }
+        guard let size = preview.imageSize, let image = preview.render(maxPixelSize: maxPixelSize) else { return nil }
+        return (image, size)
+    }
+
+    var imageSize: CGSize? {
+        if let firstImage { return CGSize(width: firstImage.width, height: firstImage.height) }
+        guard let axis, let first = strips.first else { return nil }
         let cross = axis.crossLength(of: first.image)
-        let width = axis == .vertical ? cross : length
-        let height = axis == .vertical ? length : cross
+        return axis == .vertical ? CGSize(width: cross, height: length) : CGSize(width: length, height: cross)
+    }
+
+    func render(maxPixelSize: Int? = nil) -> CGImage? {
+        guard let size = imageSize else { return nil }
+        let scale = maxPixelSize.map { min(1, CGFloat($0) / max(size.width, size.height)) } ?? 1
+        if scale == 1 {
+            if let firstImage { return firstImage }
+            if strips.count == 1 { return strips.first?.image }
+        }
+        let width = max(1, Int((size.width * scale).rounded()))
+        let height = max(1, Int((size.height * scale).rounded()))
         guard let bitmap = CaptureImage.bitmap(width: width, height: height) else { return nil }
-        for strip in strips {
-            let x = axis == .horizontal ? strip.origin - first.origin : 0
-            let y = axis == .vertical ? height - (strip.end - first.origin) : 0
-            bitmap.draw(strip.image, in: CGRect(x: x, y: y, width: strip.image.width, height: strip.image.height))
+        if scale != 1 {
+            bitmap.interpolationQuality = .medium
+            // Fractional strip edges must not blend twice with a transparent canvas.
+            bitmap.setShouldAntialias(false)
+        }
+        bitmap.scaleBy(x: CGFloat(width) / size.width, y: CGFloat(height) / size.height)
+        if let firstImage {
+            bitmap.draw(firstImage, in: CGRect(origin: .zero, size: size))
+        } else if let axis, let first = strips.first {
+            for strip in strips {
+                let origin = axis == .horizontal ? CGPoint(x: strip.origin - first.origin, y: 0)
+                    : CGPoint(x: 0, y: size.height - CGFloat(strip.end - first.origin))
+                bitmap.draw(strip.image, in: CGRect(origin: origin, size: CGSize(width: strip.image.width, height: strip.image.height)))
+            }
         }
         return bitmap.makeImage()
     }

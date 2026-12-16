@@ -179,6 +179,7 @@
 "toolScrollCapture" = "Scrolling Screenshot";
 "scrollSelectionSmall" = "Select a scrolling area at least 64 × 96 points.";
 "scrollSelectionMarked" = "Undo the annotations or start with a new selection to take a scrolling screenshot.";
+"scrollWindowSelection" = "Press Esc, start a new capture, then drag to select the scrolling area.";
 "scrollStarting" = "Getting the first frame…";
 "scrollReady" = "Scroll vertically or horizontally. The first movement sets the axis.";
 "scrollProgress" = "%lld px tall. Keep scrolling or click Done.";

@@ -6,11 +6,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let mosaicScrollHintPolicy = MosaicScrollHintPolicy(defaults: .standard)
     private let history: CaptureHistory
     private let historyPasteboard: NSPasteboard
+    private let historySaveLocation: ScreenshotLocation
+    private var historySaves: Set<URL> = []
     private var historyIssue = false
     private weak var pendingHistoryDeletion: HistoryActionButton?
     private var previewURL: URL?
+    private var historyPreviewScrollOffset: CGFloat = 0
     private var historyThumbnailTask: Task<Void, Never>?
     private var historyCopyTask: Task<Void, Never>?
+    var isCopyingHistory: Bool { historyCopyTask != nil }
     private var historyPreviewTask: Task<Void, Never>?
     private var statusItem: NSStatusItem?
     private let statusPopover = NSPopover()
@@ -20,15 +24,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var captureTask: Task<Void, Never>?
     private var overlay: CapturePanel?
     private var scrollCapture: ScrollCaptureSession?
-    private var screenPanels: [CapturePanel] = []
+    private var screenPanels: [PreparedCapturePanel] = []
     private var mouseMonitors: [Any] = []
     private var previousForegroundApp: NSRunningApplication?
     private var presentingAlert = false
 
-    init(history: CaptureHistory = CaptureHistory(), historyPasteboard: NSPasteboard = .general) {
+    init(history: CaptureHistory = CaptureHistory(), historyPasteboard: NSPasteboard = .general,
+         historySaveLocation: ScreenshotLocation = ScreenshotLocation()) {
         self.history = history
         self.historyPasteboard = historyPasteboard
+        self.historySaveLocation = historySaveLocation
         super.init()
+        statusPopover.behavior = .transient
+        statusPopover.delegate = self
+        statusPopover.animates = false
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -63,9 +72,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         item.button?.toolTip = "Klik."
         item.button?.target = self
         item.button?.action = #selector(toggleStatusPopover)
-        statusPopover.behavior = .transient
-        statusPopover.delegate = self
-        statusPopover.animates = false
         statusItem = item
     }
 
@@ -114,8 +120,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         pendingHistoryDeletion = nil
         historyThumbnailTask?.cancel()
-        historyCopyTask?.cancel()
-        historyCopyTask = nil
         historyPreviewTask?.cancel()
         stopWatchingForOutsideClicks()
     }
@@ -123,8 +127,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @MainActor
     private func refreshStatusPopover(scrollOffset: CGFloat = 0) {
         historyThumbnailTask?.cancel()
-        historyCopyTask?.cancel()
-        historyCopyTask = nil
         historyPreviewTask?.cancel()
         pendingHistoryDeletion = nil
         let strings = preferences.strings
@@ -137,6 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         previewURL = nil
+        historyPreviewScrollOffset = 0
         let visibleRows = min(max(entries.count, 1), 5)
         let listHeight = CGFloat(visibleRows * 52)
         let inset: CGFloat = 16
@@ -175,13 +178,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             list.addSubview(message)
         }
         var rows: [(URL, HistoryButton)] = []
+        let dates = HistoryDateFormatter(strings: strings)
         for (index, url) in entries.enumerated() {
             let frame = NSRect(x: 0, y: CGFloat(index * 52), width: list.bounds.width - rowInset, height: 50)
             let item = HistoryButton(frame: CGRect(origin: .zero, size: frame.size), url: url,
-                                     label: HistoryDateFormatter.label(for: url, strings: strings))
+                                     label: dates.label(for: url))
             item.target = self
             item.action = #selector(showHistoryPreview(_:))
-            let row = HistoryRow(frame: frame, preview: item, actions: historyActions(for: url))
+            let actions = historyActions(for: url)
+            let row = HistoryRow(frame: frame, preview: item, actions: actions.view, hoverActions: actions.hover)
             list.addSubview(row)
             rows.append((url, item))
         }
@@ -196,7 +201,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         scroll.documentView = list
         content.addSubview(scroll)
         if scrollOffset > 0 {
-            list.scroll(NSPoint(x: 0, y: scrollOffset))
+            let clip = scroll.contentView
+            let maximumOffset = max(0, list.bounds.height - clip.bounds.height)
+            clip.scroll(to: CGPoint(x: 0, y: min(scrollOffset, maximumOffset)))
+            scroll.reflectScrolledClipView(clip)
         }
 
         let settings = HistoryActionButton(symbol: "gearshape", label: strings(.menuSettings),
@@ -226,11 +234,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @MainActor @objc private func showHistoryPreview(_ sender: HistoryButton) {
-        historyCopyTask?.cancel()
-        historyCopyTask = nil
         historyThumbnailTask?.cancel()
         historyPreviewTask?.cancel()
         pendingHistoryDeletion = nil
+        historyPreviewScrollOffset = sender.enclosingScrollView?.contentView.bounds.minY ?? 0
         previewURL = sender.url
         let strings = preferences.strings
         let content = StatusPopoverView(frame: NSRect(x: 0, y: 0, width: 360, height: 330))
@@ -252,12 +259,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.styleHistoryImage(radius: KlikTheme.badgeRadius)
         content.addSubview(imageView)
-        let date = NSTextField(labelWithString: HistoryDateFormatter.label(for: sender.url, strings: strings))
+        let date = NSTextField(labelWithString: HistoryDateFormatter(strings: strings).label(for: sender.url))
         date.textColor = KlikTheme.historyTimestamp
         date.font = .systemFont(ofSize: 12)
         date.frame = NSRect(x: 18, y: 280, width: 140, height: 22)
         content.addSubview(date)
-        let actions = historyActions(for: sender.url)
+        let actions = historyActions(for: sender.url).view
         content.addSubview(actions)
         NSLayoutConstraint.activate([
             actions.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
@@ -282,32 +289,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    @MainActor @objc private func backToHistory() { refreshStatusPopover() }
-
-    @MainActor
-    private func historyActions(for url: URL) -> NSView {
-        let strings = preferences.strings
-        let copy = HistoryActionButton(symbol: "square.on.square", label: strings(.historyCopy), url: url,
-                                       target: self, action: #selector(copyHistory(_:)))
-        let delete = HistoryActionButton(symbol: "trash", label: strings(.historyDelete), url: url,
-                                         destructive: true, target: self, action: #selector(deleteHistory(_:)))
-        return historyButtonGroup(copy, delete)
+    @MainActor @objc private func backToHistory() {
+        refreshStatusPopover(scrollOffset: historyPreviewScrollOffset)
     }
 
     @MainActor
-    private func historyButtonGroup(_ left: HistoryActionButton, _ right: HistoryActionButton) -> NSView {
-        let group = NSView()
+    private func historyActions(for url: URL) -> (view: NSView, hover: [HistoryActionButton]) {
+        let strings = preferences.strings
+        let copy = HistoryActionButton(symbol: "square.on.square", label: strings(.historyCopy), url: url,
+                                       target: self, action: #selector(copyHistory(_:)))
+        let save = HistoryActionButton(symbol: "arrow.down.to.line", label: strings(.toolDownload), url: url,
+                                       target: self, action: #selector(saveHistory(_:)))
+        let delete = HistoryActionButton(symbol: "trash", label: strings(.historyDelete), url: url,
+                                         destructive: true, target: self, action: #selector(deleteHistory(_:)))
+        return (historyButtonGroup(copy, save, delete), [copy, save, delete])
+    }
+
+    @MainActor
+    private func historyButtonGroup(_ buttons: HistoryActionButton...) -> NSView {
+        let group = HistoryActionGroup()
         group.translatesAutoresizingMaskIntoConstraints = false
-        group.addSubview(left)
-        group.addSubview(right)
-        NSLayoutConstraint.activate([
-            left.leadingAnchor.constraint(equalTo: group.leadingAnchor),
-            left.topAnchor.constraint(equalTo: group.topAnchor),
-            left.bottomAnchor.constraint(equalTo: group.bottomAnchor),
-            right.leadingAnchor.constraint(equalTo: left.trailingAnchor, constant: 4),
-            right.trailingAnchor.constraint(equalTo: group.trailingAnchor),
-            right.centerYAnchor.constraint(equalTo: left.centerYAnchor)
-        ])
+        var previous: HistoryActionButton?
+        for button in buttons {
+            group.addSubview(button)
+            NSLayoutConstraint.activate([
+                button.leadingAnchor.constraint(equalTo: previous?.trailingAnchor ?? group.leadingAnchor,
+                                                constant: previous == nil ? 0 : 4),
+                button.topAnchor.constraint(equalTo: group.topAnchor),
+                button.bottomAnchor.constraint(equalTo: group.bottomAnchor)
+            ])
+            previous = button
+        }
+        previous?.trailingAnchor.constraint(equalTo: group.trailingAnchor).isActive = true
         return group
     }
 
@@ -319,23 +332,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @MainActor @objc private func copyHistory(_ sender: HistoryActionButton) {
-        guard isCurrentHistoryAction(sender), let url = sender.url, historyCopyTask == nil else { return }
+        guard isCurrentHistoryAction(sender), let url = sender.url else { return }
+        // A copy belongs to the user's click, independent of the popover's lifetime.
+        // A newer copy (including in another app) always takes precedence.
+        historyCopyTask?.cancel()
+        let changeCount = historyPasteboard.changeCount
         let history = history
-        historyCopyTask = Task { @MainActor [weak self] in
+        historyCopyTask = Task { @MainActor [weak self, weak sender] in
+            guard !Task.isCancelled else { return }
             let result = await Task.detached(priority: .userInitiated) {
-                Result { try history.clipboardData(url) }
+                Result { try history.clipboardPNG(url) }
             }.value
             guard let self, !Task.isCancelled else { return }
             self.historyCopyTask = nil
-            switch result {
-            case .success(let (png, tiff)):
-                if ClipboardImage.write(png: png, tiff: tiff, to: self.historyPasteboard) {
+            guard self.historyPasteboard.changeCount == changeCount else { return }
+            if case .success(let png) = result,
+               ClipboardImage.writeWithDeferredTIFF(png: png, to: self.historyPasteboard) {
+                if let sender, self.isCurrentHistoryAction(sender) {
                     self.statusPopover.performClose(nil)
-                } else {
-                    self.showAlert(self.preferences.strings(.historyErrorTitle), self.preferences.strings(.historyErrorBody))
                 }
-            case .failure:
+            } else {
                 self.showAlert(self.preferences.strings(.historyErrorTitle), self.preferences.strings(.historyErrorBody))
+            }
+        }
+    }
+
+    @MainActor @objc private func saveHistory(_ sender: HistoryActionButton) {
+        guard isCurrentHistoryAction(sender), let url = sender.url, historySaves.insert(url).inserted else { return }
+        sender.isEnabled = false
+        let location = historySaveLocation
+        Task { @MainActor [weak self, weak sender] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try CaptureDownload.save(Data(contentsOf: url), location: location) }
+            }.value
+            guard let self else { return }
+            self.historySaves.remove(url)
+            sender?.isEnabled = true
+            switch result {
+            case .success:
+                sender?.showBriefConfirmation(symbol: "checkmark", color: KlikTheme.action)
+            case .failure:
+                self.showAlert(self.preferences.strings(.toolDownload), self.preferences.strings(.downloadError))
             }
         }
     }
@@ -343,7 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @MainActor @objc private func deleteHistory(_ sender: HistoryActionButton) {
         guard isCurrentHistoryAction(sender), let url = sender.url,
               confirmHistoryDeletion(sender, hint: .historyDeleteConfirmHint) else { return }
-        let scrollOffset = sender.enclosingScrollView?.contentView.bounds.minY ?? 0
+        let scrollOffset = sender.enclosingScrollView?.contentView.bounds.minY ?? historyPreviewScrollOffset
         do {
             try history.remove(url)
             historyIssue = false
@@ -383,15 +420,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func enableShortcut(_ shortcut: CaptureShortcut) throws {
         if hotKey == nil {
             hotKey = try GlobalHotKey { [weak self] in
-                self?.requestCaptureFromShortcut()
+                self?.handleCaptureShortcut()
             }
         }
         try hotKey?.register(shortcut)
-    }
-
-    @MainActor
-    private func requestCaptureFromShortcut() {
-        DispatchQueue.main.async { [weak self] in self?.handleCaptureShortcut() }
     }
 
     @MainActor
@@ -476,6 +508,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let openPopoverFrame = statusPopover.isShown ? statusPopover.contentViewController?.view.window?.frame : nil
         let foregroundAtStart = NSWorkspace.shared.frontmostApplication
+        let startingPID = foregroundAtStart?.processIdentifier
+        let ownPID = NSRunningApplication.current.processIdentifier
         let guideWindow = practice?.window
         let guideWindowID = guideWindow.flatMap { CGWindowID(exactly: $0.windowNumber) }
         // Practice stays on its original screen; ordinary capture can switch displays.
@@ -492,31 +526,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard let self else { return }
             defer { self.captureTask = nil }
             do {
-                // Take every snapshot before showing any overlays, so no display captures
-                // another display's selection UI. Keep the open menu visible until then.
-                var panels: [CapturePanel] = []
-                for display in displays {
-                    let snapshot = try await Self.snapshot(displayID: display.id, pointSize: display.frame.size,
-                                                           scale: display.scale, excluding: guideWindowID)
-                    guard NSScreen.screens.contains(where: {
-                        $0.frame == display.frame && $0.backingScaleFactor == display.scale
-                            && ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.id
-                    }) else { throw CaptureError.displayChanged }
-                    let windows = snapshot.windows
-                    var targets = snapshot.targets
-                    // Capture the foreground app's windows while it still has focus.
-                    // Capturing after the overlay activates would render inactive selections.
-                    let foregroundIDs = targets.compactMap { target -> CGWindowID? in
-                        guard let window = windows[target.id],
-                              window.owningApplication?.processID == foregroundAtStart?.processIdentifier,
-                              foregroundAtStart?.processIdentifier != NSRunningApplication.current.processIdentifier
-                        else { return nil }
-                        return target.id
-                    }
-                    let frozenWindows = await WindowCaptureSnapshot.prepare(ids: foregroundIDs) { id in
-                        guard let window = windows[id] else { throw CaptureError.displayChanged }
-                        return try await Self.snapshot(window: window)
-                    }
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let availableDisplays = Dictionary(uniqueKeysWithValues: content.displays.map { ($0.displayID, $0) })
+                let displaySettings = Dictionary(uniqueKeysWithValues: displays.map { ($0.id, $0) })
+                let excludedWindows = content.windows.filter { $0.windowID == guideWindowID }
+                let windows = Dictionary(content.windows.filter { $0.windowID != guideWindowID }.map { ($0.windowID, $0) },
+                                         uniquingKeysWith: { first, _ in first })
+                let onScreenWindows = WindowSnap.onScreenWindows(available: Set(windows.keys))
+                let targetsByDisplay = displays.map { display in
+                    let displayBounds = CGDisplayBounds(display.id)
+                    var targets = onScreenWindows.compactMap { $0.onDisplay(displayBounds, canvasSize: display.frame.size) }
                     if let popover = openPopoverFrame {
                         let visible = popover.intersection(display.frame)
                         if !visible.isNull && !visible.isEmpty {
@@ -526,39 +545,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                             targets.insert(WindowSnap(id: 0, frame: local, usesDesktopImage: true), at: 0)
                         }
                     }
-                    let scrollAction: ((CGRect) -> Void)? = practice == nil ? { [weak self] selection in
-                        self?.beginScrollCapture(selection: selection, displayID: display.id,
-                                                 frame: display.frame, scale: display.scale, strings: strings)
-                    } : nil
-                    let panel = CapturePanel(frame: display.frame, image: snapshot.image, windowTargets: targets,
-                                             strings: strings, guided: practice != nil,
-                                             scrollHintPolicy: self.mosaicScrollHintPolicy,
-                                             captureWindow: { id in
-                                                 try await frozenWindows.image(for: id) {
-                                                     guard let window = windows[id] else { throw CaptureError.displayChanged }
-                                                     return try await Self.snapshot(window: window)
-                                                 }
-                                             }, startScrollCapture: scrollAction,
-                                             recordCapture: { [weak self] png in await self?.recordCapture(png) }) {
-                        [weak self, weak practice] outcome in
-                        self?.closeCapture(restoreFocus: practice == nil)
-                        practice?.returnFromPractice(outcome)
+                    return (display: display, targets: targets)
+                }
+                let foregroundIDs = targetsByDisplay.flatMap(\.targets).compactMap { target -> CGWindowID? in
+                    guard let startingPID, startingPID != ownPID,
+                          windows[target.id]?.owningApplication?.processID == startingPID else { return nil }
+                    return target.id
+                }
+                // Freeze every display and foreground window before activating the overlay.
+                let snapshots = try await CaptureSnapshots.prepare(displayIDs: displays.map(\.id), windowIDs: foregroundIDs) { source in
+                    switch source {
+                    case .display(let id):
+                        guard let display = availableDisplays[id], let settings = displaySettings[id] else {
+                            throw CaptureError.displayChanged
+                        }
+                        return try await Self.snapshot(display: display, pointSize: settings.frame.size,
+                                                       scale: settings.scale, excluding: excludedWindows)
+                    case .window(let id):
+                        guard let window = windows[id] else { throw CaptureError.displayChanged }
+                        return try await Self.snapshot(window: window)
                     }
-                    panels.append(panel)
                 }
                 // A screenshot can take long enough for the user to change apps.
                 // Respect that choice instead of activating an obsolete capture.
                 if practice == nil, !CaptureFocus.mayPresent(
-                    startingPID: foregroundAtStart?.processIdentifier,
+                    startingPID: startingPID,
                     currentPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                    ownPID: NSRunningApplication.current.processIdentifier) {
+                    ownPID: ownPID) {
                     return
+                }
+                let currentScreens = NSScreen.screens
+                let isPractice = practice != nil
+                let hintPolicy = self.mosaicScrollHintPolicy
+                let panels = try targetsByDisplay.map { display, targets in
+                    guard let image = snapshots.displays[display.id], currentScreens.contains(where: {
+                        $0.frame == display.frame && $0.backingScaleFactor == display.scale
+                            && ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.id
+                    }) else { throw CaptureError.displayChanged }
+                    let startScroll: ((CGRect) -> Void)? = isPractice ? nil : { [weak self] selection in
+                        self?.beginScrollCapture(selection: selection, displayID: display.id,
+                                                 frame: display.frame, scale: display.scale, strings: strings)
+                    }
+                    return PreparedCapturePanel(frame: display.frame) { [weak self, weak practice] in
+                        CapturePanel(frame: display.frame, image: image, windowTargets: targets,
+                                     strings: strings, guided: isPractice, scrollHintPolicy: hintPolicy,
+                                     captureWindow: { id in
+                                         try await snapshots.windowImage(for: id) {
+                                             guard let window = windows[id] else { throw CaptureError.displayChanged }
+                                             return try await Self.snapshot(window: window)
+                                         }
+                                     }, startScrollCapture: startScroll,
+                                     recordCapture: { [weak self] in self?.enqueueCaptureHistory($0) }) {
+                            [weak self, weak practice] outcome in
+                            self?.closeCapture(restoreFocus: !isPractice)
+                            practice?.returnFromPractice(outcome)
+                        }
+                    }
                 }
                 if self.statusPopover.isShown { self.statusPopover.performClose(nil) }
                 self.screenPanels = panels
                 let initial = panels.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
                     ?? panels.first(where: { $0.frame == screen.frame })
-                guard let panel = initial, try await self.presentCapture(panel, returningTo: foregroundAtStart) else {
+                guard let panel = initial?.panel, try await self.presentCapture(panel, returningTo: foregroundAtStart) else {
                     throw CaptureError.overlayFocus
                 }
                 self.watchMouseForScreenChanges()
@@ -604,8 +652,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @MainActor
     private func switchScreenIfNeeded() {
-        guard NSEvent.pressedMouseButtons == 0, let current = overlay, !current.isRecognizingText,
-              let next = screenPanels.first(where: { $0.frame.contains(NSEvent.mouseLocation) }),
+        guard NSEvent.pressedMouseButtons == 0, let current = overlay, !current.isRecognizingText, !current.isExporting,
+              let next = screenPanels.first(where: { $0.frame.contains(NSEvent.mouseLocation) })?.panel,
               next !== current else { return }
         let windowSnapHeld = current.isWindowSnapHeld
         current.orderOut(nil)
@@ -615,26 +663,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         _ = next.present()
     }
 
-    private static func snapshot(displayID: CGDirectDisplayID, pointSize: CGSize,
-                                 scale: CGFloat, excluding windowID: CGWindowID?) async throws
-        -> (image: CGImage, windows: [CGWindowID: SCWindow], targets: [WindowSnap]) {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-            throw CaptureError.displayChanged
-        }
-        let excludedWindows = content.windows.filter { $0.windowID == windowID }
+    private static func snapshot(display: SCDisplay, pointSize: CGSize, scale: CGFloat,
+                                 excluding excludedWindows: [SCWindow]) async throws -> CGImage {
         let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
         let config = SCStreamConfiguration()
         config.width = Int((pointSize.width * scale).rounded())
         config.height = Int((pointSize.height * scale).rounded())
         config.showsCursor = false
-        var windows: [CGWindowID: SCWindow] = [:]
-        for window in content.windows where window.windowID != windowID {
-            windows[window.windowID] = window
-        }
-        let targets = WindowSnap.candidates(on: displayID, canvasSize: pointSize, available: Set(windows.keys))
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        return (image, windows, targets)
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
     private static func snapshot(window: SCWindow) async throws -> CGImage {
@@ -663,7 +699,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         let session = ScrollCaptureSession(selection: selection, screenFrame: frame, visibleFrame: screen.visibleFrame,
-                                           strings: strings, record: { [weak self] in await self?.recordCapture($0) },
+                                           strings: strings, record: { [weak self] in self?.enqueueCaptureHistory($0) },
                                            finish: { [weak self] in self?.closeCapture() })
         scrollCapture = session
         hideCapturePanels()
@@ -675,13 +711,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @MainActor
-    private func recordCapture(_ png: Data) async {
+    private func enqueueCaptureHistory(_ png: Data) {
+        guard let pending = history.prepareRecord(png) else { return }
+        Task { [weak self] in await self?.writeCaptureHistory(pending) }
+    }
+
+    @MainActor
+    private func writeCaptureHistory(_ pending: CaptureHistory.PendingRecord) async {
         let history = history
         let failed = await Task.detached(priority: .utility) {
-            do { try history.record(png); return false }
+            do { try history.record(pending); return false }
             catch { return true }
         }.value
         historyIssue = failed
+        if statusPopover.isShown, previewURL == nil, !isCopyingHistory, pendingHistoryDeletion == nil,
+           let scroll = statusPopover.contentViewController?.view.subviews.compactMap({ $0 as? HistoryScrollView }).first {
+            refreshStatusPopover(scrollOffset: scroll.contentView.bounds.minY)
+        }
     }
 
     private var ownsForeground: Bool {
@@ -726,6 +772,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 }
 
+@MainActor
+private final class PreparedCapturePanel {
+    let frame: CGRect
+    private let makePanel: () -> CapturePanel
+    lazy var panel = makePanel()
+
+    init(frame: CGRect, makePanel: @escaping () -> CapturePanel) {
+        self.frame = frame
+        self.makePanel = makePanel
+    }
+}
+
 enum CaptureFocus {
     static func mayPresent(startingPID: pid_t?, currentPID: pid_t?, ownPID: pid_t) -> Bool {
         guard let start = startingPID, let current = currentPID else { return true }
@@ -751,12 +809,13 @@ private final class StatusPopoverView: NSView {
 }
 
 private final class HistoryActionButton: HoverButton {
+    static let width: CGFloat = 34
     let url: URL?
     private let label: String
     private let symbolImage: NSImage?
     private let iconTint: NSColor
     private var confirming = false
-    private lazy var controlWidth = widthAnchor.constraint(equalToConstant: 34)
+    private lazy var controlWidth = widthAnchor.constraint(equalToConstant: Self.width)
 
     init(symbol: String, label: String, url: URL? = nil, destructive: Bool = false,
          target: AnyObject, action: Selector) {
@@ -782,7 +841,7 @@ private final class HistoryActionButton: HoverButton {
 
     func setConfirmation(_ confirmation: String?, hint: String? = nil) {
         confirming = confirmation != nil
-        controlWidth.constant = confirming ? 68 : 34
+        controlWidth.constant = confirming ? 68 : Self.width
         image = confirming ? nil : symbolImage
         title = confirmation ?? (symbolImage == nil ? label : "")
         if let confirmation {
@@ -808,6 +867,12 @@ private final class HistoryActionButton: HoverButton {
             KlikTheme.setBackground(KlikTheme.dangerSurface.cgColor, on: layer,
                                     animated: animated && window?.isVisible == true)
         }
+    }
+}
+
+private final class HistoryActionGroup: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) as? HistoryActionButton
     }
 }
 
@@ -870,19 +935,19 @@ private final class HistoryScrollView: NSScrollView {
 
 private final class HistoryRow: NSView {
     private let preview: HistoryButton
-    private let actions: NSView
+    private let hoverActions: [HistoryActionButton]
 
     override var isFlipped: Bool { true }
 
-    init(frame: NSRect, preview: HistoryButton, actions: NSView) {
+    init(frame: NSRect, preview: HistoryButton, actions: NSView, hoverActions: [HistoryActionButton]) {
         self.preview = preview
-        self.actions = actions
+        self.hoverActions = hoverActions
         super.init(frame: frame)
         autoresizingMask = .width
         preview.translatesAutoresizingMaskIntoConstraints = false
         addSubview(preview)
         addSubview(actions)
-        actions.isHidden = true
+        for button in hoverActions { button.isHidden = true }
         NSLayoutConstraint.activate([
             preview.leadingAnchor.constraint(equalTo: leadingAnchor),
             preview.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -898,9 +963,9 @@ private final class HistoryRow: NSView {
     func setHovered(_ hovered: Bool) {
         preview.setHovered(hovered)
         preview.timestamp.isHidden = hovered
-        actions.isHidden = !hovered
-        if !hovered {
-            for case let button as HoverButton in actions.subviews { button.setHovered(false) }
+        for button in hoverActions {
+            button.isHidden = !hovered
+            if !hovered { button.setHovered(false) }
         }
     }
 }
@@ -927,7 +992,7 @@ private final class HistoryButton: HoverButton {
         timestamp.textColor = KlikTheme.historyTimestamp
         timestamp.alignment = .right
         timestamp.lineBreakMode = .byTruncatingTail
-        timestamp.frame = NSRect(x: 70, y: 16, width: frame.width - 78, height: 18)
+        timestamp.frame = NSRect(x: 70, y: 16, width: frame.width - 82, height: 18)
         timestamp.autoresizingMask = .width
         addSubview(timestamp)
     }

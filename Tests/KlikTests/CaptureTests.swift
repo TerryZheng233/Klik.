@@ -147,6 +147,84 @@ final class CaptureTests: XCTestCase {
         try assertRed(result, x: 60, y: 50)
     }
 
+    func testMosaicsNeverResampleCoveredPixelsInEitherOrder() throws {
+        let cover = Mark.mosaic([CGPoint(x: 64, y: 90), CGPoint(x: 136, y: 90)], diameter: 26,
+                                style: .manual, color: CoverColor(red: 1, green: 1, blue: 1))
+        for scale in [1, 2] {
+            let (red, blue) = try mosaicSources(scale: scale, difference: CGRect(x: 60, y: 51, width: 40, height: 18))
+            let selection = CGRect(x: 51, y: 42, width: 104, height: 96)
+            func pixels(_ source: CaptureImage, _ marks: [Mark], preview: Mark? = nil) throws -> Data {
+                try pixelData(XCTUnwrap(source.render(selection: selection, marks: marks, preview: preview,
+                                                       cacheResult: true)))
+            }
+            let covered = try pixels(red, [cover])
+            XCTAssertEqual(covered, try pixels(blue, [cover]))
+            for style in [MosaicStyle.pixel, .brush] {
+                let effect = Mark.mosaic([CGPoint(x: 100, y: 54), CGPoint(x: 100, y: 126)], style: style)
+                XCTAssertNotEqual(try pixels(red, [effect]), try pixels(blue, [effect]))
+                XCTAssertEqual(try pixels(red, [cover], preview: effect), covered)
+                XCTAssertEqual(try pixels(red, [cover, effect]), try pixels(blue, [cover, effect]))
+                XCTAssertEqual(try pixels(red, [effect, cover]), covered, "No halo outside the cover")
+                XCTAssertNotEqual(try pixels(red, [effect]), try pixels(blue, [effect]), "Undo must drop the cover")
+            }
+        }
+    }
+
+    func testMosaicsNeverSampleOutsideSelection() throws {
+        for scale in [1, 2] {
+            let (red, blue) = try mosaicSources(scale: scale, difference: CGRect(x: 0, y: 0, width: 31, height: 120))
+            let selection = CGRect(x: 51, y: 42, width: 104, height: 96)
+            let expected = try pixelData(XCTUnwrap(red.render(selection: selection, marks: [])))
+            for style in [MosaicStyle.pixel, .brush] {
+                let effect = Mark.mosaic([CGPoint(x: 57, y: 60), CGPoint(x: 57, y: 120)], style: style)
+                for source in [red, blue] {
+                    // Prime the filter with the full window, then move the crop over its coloured edge.
+                    _ = try XCTUnwrap(source.render(selection: source.frame, marks: [effect]))
+                    let cropped = try XCTUnwrap(source.render(selection: selection, marks: [effect]))
+                    XCTAssertEqual(try pixelData(cropped), expected)
+                }
+            }
+        }
+    }
+
+    func testFilterDoesNotTintOverlappingSolidCoversOrHideNewerInk() throws {
+        let (source, _) = try mosaicSources(scale: 2, difference: .zero)
+        let selection = CGRect(x: 51, y: 42, width: 104, height: 96)
+        let black = Mark.mosaic([CGPoint(x: 64, y: 90), CGPoint(x: 136, y: 90)], diameter: 26, style: .manual)
+        let blue = Mark.mosaic([CGPoint(x: 100, y: 90)], diameter: 14, style: .manual,
+                               color: CoverColor(red: 0, green: 0, blue: 1))
+        let ink = Mark.pen([CGPoint(x: 100, y: 90)], .red, width: 5)
+        for style in [MosaicStyle.pixel, .brush] {
+            let effect = Mark.mosaic([CGPoint(x: 100, y: 54), CGPoint(x: 100, y: 126)], style: style)
+            let result = try XCTUnwrap(source.render(selection: selection, marks: [black, blue, effect]))
+            XCTAssertEqual(try rgba(result, x: 98, y: 96), [0, 0, 255, 255])
+            XCTAssertEqual(try rgba(result, x: 98, y: 116), [0, 0, 0, 255])
+            let annotated = try XCTUnwrap(source.render(selection: selection, marks: [black, blue, effect, ink]))
+            try assertRed(annotated, x: 98, y: 96)
+        }
+    }
+
+    private func mosaicSources(scale: Int, difference: CGRect) throws -> (CaptureImage, CaptureImage) {
+        func source(_ color: CGColor) throws -> CaptureImage {
+            let image = try makeImage(width: 160 * scale, height: 120 * scale) { context in
+                context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+                context.setFillColor(CGColor(gray: 1, alpha: 1))
+                context.fill(CGRect(x: 0, y: 0, width: 160, height: 120))
+                context.setFillColor(color)
+                context.fill(difference)
+            }
+            return CaptureImage(image: image, size: CGSize(width: 160, height: 120), origin: CGPoint(x: 20, y: 30))
+        }
+        return try (source(CGColor(red: 1, green: 0, blue: 0, alpha: 1)),
+                    source(CGColor(red: 0, green: 0, blue: 1, alpha: 1)))
+    }
+
+    private func pixelData(_ image: CGImage) throws -> Data {
+        let context = try bitmap(width: image.width, height: image.height)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return Data(bytes: try XCTUnwrap(context.data), count: context.bytesPerRow * image.height)
+    }
+
     func testMosaicFollowsBrushInsteadOfItsBoundingBox() throws {
         let source = try makeImage(width: 224, height: 224) { context in
             context.setFillColor(CGColor(gray: 0, alpha: 1))
@@ -184,6 +262,35 @@ final class CaptureTests: XCTestCase {
         XCTAssertNotEqual(try rgba(smallImage, x: 144, y: 112), try rgba(smallImage, x: 145, y: 112))
         XCTAssertEqual(try rgba(largeImage, x: 144, y: 112), try rgba(largeImage, x: 145, y: 112))
         XCTAssertNotEqual(small, large)
+    }
+
+    func testSharedMarkupRenderNeverReusesOldCoverOrUncommittedPreview() throws {
+        let source = try makeImage(width: 200, height: 200) { context in
+            context.setFillColor(CGColor(gray: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 200, height: 200))
+        }
+        let capture = CaptureImage(image: source, size: CGSize(width: 100, height: 100))
+        let point = CGPoint(x: 50, y: 50)
+        let cover = Mark.mosaic([point], diameter: 20, style: .manual, color: .fallback)
+        _ = try XCTUnwrap(capture.visibleColor(at: point, selection: capture.frame, marks: [cover]))
+        let covered = try XCTUnwrap(capture.render(selection: capture.frame, marks: [cover]))
+        let unchanged = try XCTUnwrap(capture.render(selection: capture.frame, marks: [cover]))
+        XCTAssertTrue(covered === unchanged)
+        XCTAssertEqual(try rgba(covered, x: 100, y: 100), [0, 0, 0, 255])
+        let draft = Mark.mosaic([point], diameter: 20, style: .manual, color: CoverColor(red: 1, green: 0, blue: 0))
+        let preview = try XCTUnwrap(capture.render(selection: capture.frame, marks: [cover], preview: draft, cacheResult: true))
+        XCTAssertEqual(try rgba(preview, x: 100, y: 100), [255, 0, 0, 255])
+        let committed = try XCTUnwrap(capture.render(selection: capture.frame, marks: [cover], cacheResult: true))
+        XCTAssertEqual(try rgba(committed, x: 100, y: 100), [0, 0, 0, 255])
+        let recoloured = try XCTUnwrap(capture.render(selection: capture.frame, marks: [draft], cacheResult: true))
+        XCTAssertEqual(try rgba(recoloured, x: 100, y: 100), [255, 0, 0, 255])
+        let moved = cover.translated(by: CGPoint(x: 25, y: 0))
+        let updated = try XCTUnwrap(capture.render(selection: capture.frame, marks: [moved], cacheResult: true))
+        XCTAssertEqual(try rgba(updated, x: 100, y: 100), [255, 255, 255, 255])
+        XCTAssertEqual(try rgba(updated, x: 150, y: 100), [0, 0, 0, 255])
+        let cropped = try XCTUnwrap(capture.render(selection: capture.frame.insetBy(dx: 10, dy: 10), marks: [moved]))
+        XCTAssertEqual(cropped.width, 160)
+        XCTAssertEqual(try rgba(cropped, x: 130, y: 80), [0, 0, 0, 255])
     }
 
     func testSoftAndPickedColorMosaicAreFlattenedIntoOutput() throws {
