@@ -29,9 +29,12 @@ struct UpdateChecker {
         struct Release: Decodable {
             struct Asset: Decodable { let name: String; let browser_download_url: URL; let digest: String? }
             let tag_name: String
+            let draft: Bool?
+            let prerelease: Bool?
             let assets: [Asset]?
         }
         guard status == 200, let release = try? JSONDecoder().decode(Release.self, from: data),
+              release.draft != true, release.prerelease != true,
               let latest = components(release.tag_name), let current = components(currentVersion) else {
             return .unavailable
         }

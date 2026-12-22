@@ -2,6 +2,26 @@
 
 Changes are listed newest first. / 按版本从新到旧记录。
 
+## 0.1.25 — 2026-12-22
+
+**English**
+
+- Klik freezes the image when you start a capture. Hold Space to select a window and take your time marking it up. Confirming keeps the same frame, even if the video has moved on.
+- Fixed a full-screen capture issue that could shrink the image into a corner and leave green margins. Moving the pointer to ✓ or revealing the menu bar no longer cancels the capture.
+- Text annotations and recognised text now support standard editing shortcuts, with separate undo histories. Esc dismisses a colour picker or a text replacement prompt before it cancels a capture.
+- If you copy something else while Klik prepares an image, the newer clipboard item stays in place. You can retry without losing the screenshot.
+- Moving away from a recent screenshot cancels its delete confirmation. Klik also checks for incomplete PNG files before copying or saving them.
+- Kept the toolbar within narrow screens, gave scrolling capture messages their own space and aligned the history slider labels in Settings.
+
+**简体中文**
+
+- 开始截图时，Klik 就会定格画面。按住空格选窗、添加标注、确认截图，保留的都是最初捕获的那一帧，即使视频还在播放。
+- 修复了全屏截图偶尔缩到左下角、上方和右侧露出绿色背景的问题。移向 ✓ 或触发屏幕顶端的菜单栏时，截图也不会被取消。
+- 文字标注和识别结果支持常用编辑快捷键，撤销记录相互独立。打开调色板或「替换文字」提示时，按 Esc 会先关闭它们，保留当前截图。
+- 准备图片期间，如果你又复制了其他内容，Klik 会保留剪贴板里的新内容。需要时可以直接重试，无需重新截图。
+- 在最近截图中，移开指针就会取消该行的删除确认。复制或保存前，Klik 也会检查 PNG 文件是否完整。
+- 窄屏下的工具栏不再超出屏幕，长截图提示有了单独的显示空间，设置中的历史数量刻度也与滑块对齐。
+
 ## 0.1.24 — 2026-12-17
 
 **English**

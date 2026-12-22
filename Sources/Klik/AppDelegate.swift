@@ -1,7 +1,6 @@
 import AppKit
-import ScreenCaptureKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private let preferences = KlikPreferences()
     private let mosaicScrollHintPolicy = MosaicScrollHintPolicy(defaults: .standard)
     private let history: CaptureHistory
@@ -333,6 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @MainActor @objc private func copyHistory(_ sender: HistoryActionButton) {
         guard isCurrentHistoryAction(sender), let url = sender.url else { return }
+        cancelHistoryDeletion()
         // A copy belongs to the user's click, independent of the popover's lifetime.
         // A newer copy (including in another app) always takes precedence.
         historyCopyTask?.cancel()
@@ -341,7 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         historyCopyTask = Task { @MainActor [weak self, weak sender] in
             guard !Task.isCancelled else { return }
             let result = await Task.detached(priority: .userInitiated) {
-                Result { try history.clipboardPNG(url) }
+                Result { try history.readPNG(url) }
             }.value
             guard let self, !Task.isCancelled else { return }
             self.historyCopyTask = nil
@@ -359,11 +359,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @MainActor @objc private func saveHistory(_ sender: HistoryActionButton) {
         guard isCurrentHistoryAction(sender), let url = sender.url, historySaves.insert(url).inserted else { return }
+        cancelHistoryDeletion()
         sender.isEnabled = false
         let location = historySaveLocation
+        let history = history
         Task { @MainActor [weak self, weak sender] in
             let result = await Task.detached(priority: .userInitiated) {
-                Result { try CaptureDownload.save(Data(contentsOf: url), location: location) }
+                Result { try CaptureDownload.save(history.readPNG(url), location: location) }
             }.value
             guard let self else { return }
             self.historySaves.remove(url)
@@ -391,9 +393,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @MainActor
-    private func confirmHistoryDeletion(_ sender: HistoryActionButton, hint: UIKey) -> Bool {
-        if pendingHistoryDeletion === sender { return true }
+    private func cancelHistoryDeletion() {
         pendingHistoryDeletion?.setConfirmation(nil)
+        pendingHistoryDeletion = nil
+    }
+
+    @MainActor
+    private func confirmHistoryDeletion(_ sender: HistoryActionButton, hint: UIKey) -> Bool {
+        if pendingHistoryDeletion === sender, sender.confirming { return true }
+        cancelHistoryDeletion()
         pendingHistoryDeletion = sender
         let strings = preferences.strings
         sender.setConfirmation(strings(.menuHistoryConfirmClear), hint: strings(hint))
@@ -471,8 +479,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @MainActor
-    func applicationDidResignActive(_ notification: Notification) {
-        if captureTask == nil, overlay?.isVisible == true { closeCapture(restoreFocus: false) }
+    func windowDidResignKey(_ notification: Notification) {
+        guard let panel = notification.object as? CapturePanel else { return }
+        // Switching displays orders the old panel out before the new one becomes key.
+        DispatchQueue.main.async { [weak self, weak panel] in
+            guard let self, let panel, self.overlay === panel, panel.isVisible,
+                  !panel.isKeyWindow else { return }
+            self.closeCapture(restoreFocus: false)
+        }
     }
 
     @MainActor
@@ -514,11 +528,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let guideWindowID = guideWindow.flatMap { CGWindowID(exactly: $0.windowNumber) }
         // Practice stays on its original screen; ordinary capture can switch displays.
         let screens = practice == nil ? NSScreen.screens : [screen]
-        let displays = screens.compactMap { screen -> (frame: CGRect, scale: CGFloat, id: CGDirectDisplayID)? in
-            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
-            return (screen.frame, screen.backingScaleFactor, number.uint32Value)
-        }
-        guard displays.count == screens.count else {
+        let displays = screens.compactMap(CaptureDisplay.init)
+        guard displays.count == screens.count, let initialDisplay = displays.first(where: { $0.frame == screen.frame }) else {
             showAlert(strings(.displayUnavailable), strings(.captureRetry))
             return
         }
@@ -526,46 +537,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard let self else { return }
             defer { self.captureTask = nil }
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                let availableDisplays = Dictionary(uniqueKeysWithValues: content.displays.map { ($0.displayID, $0) })
-                let displaySettings = Dictionary(uniqueKeysWithValues: displays.map { ($0.id, $0) })
-                let excludedWindows = content.windows.filter { $0.windowID == guideWindowID }
-                let windows = Dictionary(content.windows.filter { $0.windowID != guideWindowID }.map { ($0.windowID, $0) },
-                                         uniquingKeysWith: { first, _ in first })
-                let onScreenWindows = WindowSnap.onScreenWindows(available: Set(windows.keys))
-                let targetsByDisplay = displays.map { display in
-                    let displayBounds = CGDisplayBounds(display.id)
-                    var targets = onScreenWindows.compactMap { $0.onDisplay(displayBounds, canvasSize: display.frame.size) }
-                    if let popover = openPopoverFrame {
-                        let visible = popover.intersection(display.frame)
-                        if !visible.isNull && !visible.isEmpty {
-                            let local = CGRect(x: visible.minX - display.frame.minX,
-                                               y: display.frame.maxY - visible.maxY,
-                                               width: visible.width, height: visible.height)
-                            targets.insert(WindowSnap(id: 0, frame: local, usesDesktopImage: true), at: 0)
-                        }
-                    }
-                    return (display: display, targets: targets)
-                }
-                let foregroundIDs = targetsByDisplay.flatMap(\.targets).compactMap { target -> CGWindowID? in
-                    guard let startingPID, startingPID != ownPID,
-                          windows[target.id]?.owningApplication?.processID == startingPID else { return nil }
-                    return target.id
-                }
-                // Freeze every display and foreground window before activating the overlay.
-                let snapshots = try await CaptureSnapshots.prepare(displayIDs: displays.map(\.id), windowIDs: foregroundIDs) { source in
-                    switch source {
-                    case .display(let id):
-                        guard let display = availableDisplays[id], let settings = displaySettings[id] else {
-                            throw CaptureError.displayChanged
-                        }
-                        return try await Self.snapshot(display: display, pointSize: settings.frame.size,
-                                                       scale: settings.scale, excluding: excludedWindows)
-                    case .window(let id):
-                        guard let window = windows[id] else { throw CaptureError.displayChanged }
-                        return try await Self.snapshot(window: window)
-                    }
-                }
+                let frames = try await ScreenSnapshot.capture(displays, startingOn: initialDisplay,
+                                                               excluding: guideWindowID, popover: openPopoverFrame,
+                                                               isPractice: practice != nil)
                 // A screenshot can take long enough for the user to change apps.
                 // Respect that choice instead of activating an obsolete capture.
                 if practice == nil, !CaptureFocus.mayPresent(
@@ -577,29 +551,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let currentScreens = NSScreen.screens
                 let isPractice = practice != nil
                 let hintPolicy = self.mosaicScrollHintPolicy
-                let panels = try targetsByDisplay.map { display, targets in
-                    guard let image = snapshots.displays[display.id], currentScreens.contains(where: {
-                        $0.frame == display.frame && $0.backingScaleFactor == display.scale
-                            && ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display.id
-                    }) else { throw CaptureError.displayChanged }
+                let panels = try frames.map { frame in
+                    let display = frame.display
+                    guard currentScreens.contains(where: display.matches) else { throw CaptureError.displayChanged }
                     let startScroll: ((CGRect) -> Void)? = isPractice ? nil : { [weak self] selection in
                         self?.beginScrollCapture(selection: selection, displayID: display.id,
                                                  frame: display.frame, scale: display.scale, strings: strings)
                     }
                     return PreparedCapturePanel(frame: display.frame) { [weak self, weak practice] in
-                        CapturePanel(frame: display.frame, image: image, windowTargets: targets,
-                                     strings: strings, guided: isPractice, scrollHintPolicy: hintPolicy,
-                                     captureWindow: { id in
-                                         try await snapshots.windowImage(for: id) {
-                                             guard let window = windows[id] else { throw CaptureError.displayChanged }
-                                             return try await Self.snapshot(window: window)
-                                         }
-                                     }, startScrollCapture: startScroll,
-                                     recordCapture: { [weak self] in self?.enqueueCaptureHistory($0) }) {
+                        let panel = CapturePanel(frame: display.frame, image: frame.image,
+                                                 windowTargets: frame.targets, windowImages: frame.windows,
+                                                 strings: strings, guided: isPractice,
+                                                 scrollHintPolicy: hintPolicy, startScrollCapture: startScroll,
+                                                 recordCapture: { [weak self] in self?.enqueueCaptureHistory($0) }) {
                             [weak self, weak practice] outcome in
                             self?.closeCapture(restoreFocus: !isPractice)
                             practice?.returnFromPractice(outcome)
                         }
+                        panel.delegate = self
+                        return panel
                     }
                 }
                 if self.statusPopover.isShown { self.statusPopover.performClose(nil) }
@@ -623,16 +593,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func presentCapture(_ panel: CapturePanel, returningTo foreground: NSRunningApplication?) async throws -> Bool {
         previousForegroundApp = foreground?.processIdentifier == NSRunningApplication.current.processIdentifier
             ? nil : foreground
-        // App activation and the key-window handoff can complete on different run-loop turns.
+        // A nonactivating panel can become key while the captured app stays frontmost.
         overlay = panel
         panel.alphaValue = 0
         panel.orderFrontRegardless()
-        NSApp.activate()
-        // The shortcut is an explicit request for keyboard input. Menu-bar
-        // interactions can leave another app active, preventing a normal activation.
-        NSApp.activate(ignoringOtherApps: true)
         for _ in 0..<24 {
-            if panel.present() { return true }
+            if panel.present(startedWith: preferences.shortcut) { return true }
             try await Task.sleep(for: .milliseconds(20))
         }
         return false
@@ -661,28 +627,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         next.isWindowSnapHeld = windowSnapHeld
         next.alphaValue = 0
         _ = next.present()
-    }
-
-    private static func snapshot(display: SCDisplay, pointSize: CGSize, scale: CGFloat,
-                                 excluding excludedWindows: [SCWindow]) async throws -> CGImage {
-        let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
-        let config = SCStreamConfiguration()
-        config.width = Int((pointSize.width * scale).rounded())
-        config.height = Int((pointSize.height * scale).rounded())
-        config.showsCursor = false
-        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-    }
-
-    private static func snapshot(window: SCWindow) async throws -> CGImage {
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        let size = filter.contentRect.size
-        let scale = CGFloat(filter.pointPixelScale)
-        let config = SCStreamConfiguration()
-        config.width = max(1, Int((size.width * scale).rounded()))
-        config.height = max(1, Int((size.height * scale).rounded()))
-        config.showsCursor = false
-        config.ignoreShadowsSingleWindow = true
-        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
     @MainActor
@@ -814,7 +758,7 @@ private final class HistoryActionButton: HoverButton {
     private let label: String
     private let symbolImage: NSImage?
     private let iconTint: NSColor
-    private var confirming = false
+    private(set) var confirming = false
     private lazy var controlWidth = widthAnchor.constraint(equalToConstant: Self.width)
 
     init(symbol: String, label: String, url: URL? = nil, destructive: Bool = false,
@@ -965,7 +909,10 @@ private final class HistoryRow: NSView {
         preview.timestamp.isHidden = hovered
         for button in hoverActions {
             button.isHidden = !hovered
-            if !hovered { button.setHovered(false) }
+            if !hovered {
+                button.setHovered(false)
+                if button.confirming { button.setConfirmation(nil) }
+            }
         }
     }
 }
@@ -1025,7 +972,7 @@ private final class PassiveTextField: NSTextField {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-private enum CaptureError: KlikLocalizedError {
+enum CaptureError: KlikLocalizedError {
     case displayChanged
     case overlayFocus
 

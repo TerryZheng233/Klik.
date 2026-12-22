@@ -1,7 +1,41 @@
 import AppKit
 
+// Klik runs without a main menu. Supply the Edit menu shortcuts only to the
+// focused text view, and keep its undo history separate from other editors.
+class CaptureTextView: NSTextView {
+    private let edits = UndoManager()
+    override var undoManager: UndoManager? { edits }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        guard window?.firstResponder === self, event.type == .keyDown, !hasMarkedText(),
+              flags == .command || flags == [.command, .shift] else {
+            return super.performKeyEquivalent(with: event)
+        }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "a" where flags == .command: selectAll(nil)
+        case "c" where flags == .command: copy(nil)
+        case "x" where flags == .command && isEditable: cut(nil)
+        case "v" where flags == .command && isEditable: pasteAsPlainText(nil)
+        case "z" where isEditable:
+            breakUndoCoalescing()
+            if flags.contains(.shift) { edits.redo() } else { edits.undo() }
+        default: return super.performKeyEquivalent(with: event)
+        }
+        return true
+    }
+
+    func replaceText(_ value: String) {
+        breakUndoCoalescing()
+        string = value
+        edits.removeAllActions()
+        setSelectedRange(NSRange(location: 0, length: 0))
+        scrollRangeToVisible(selectedRange())
+    }
+}
+
 // An unframed, multiline editor that uses the same typography as the saved mark.
-final class InlineMarkupTextView: NSTextView {
+final class InlineMarkupTextView: CaptureTextView {
     private let maximumWidth: CGFloat
 
     init(origin: CGPoint, maximumWidth: CGFloat, ink: Ink, size: CGFloat, text: String) {

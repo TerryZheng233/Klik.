@@ -823,6 +823,17 @@ final class ScrollStitcherTests: XCTestCase {
             let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
                 timestamp: 0, windowNumber: window.windowNumber, context: nil,
                 characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+            if edge == nil {
+                let panel = try XCTUnwrap(window as? ScrollCapturePreview)
+                window.sendEvent(enter)
+                XCTAssertTrue(panel.isExporting)
+                pasteboard.clearContents()
+                pasteboard.setString("more recent copy", forType: .string)
+                _ = try await wait { panel.isExporting ? nil : true }
+                XCTAssertFalse(finished)
+                XCTAssertNil(recordedPNG)
+                XCTAssertEqual(pasteboard.string(forType: .string), "more recent copy")
+            }
             window.sendEvent(enter)
             _ = try await wait { finished ? true : nil }
             session.close()

@@ -694,6 +694,7 @@ final class ScrollCaptureSession: NSObject {
     private func export(_ image: CGImage, to destination: CaptureView.Destination) {
         guard let preview, !preview.isExporting else { return }
         preview.isExporting = true
+        let copyCount = destination == .clipboard ? pasteboard.changeCount : nil
         task = Task { [weak self, weak preview] in
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try PreparedCaptureExport.make(image: image, destination: destination, eagerTIFF: false) }
@@ -709,6 +710,10 @@ final class ScrollCaptureSession: NSObject {
             }
             switch destination {
             case .clipboard:
+                guard self.pasteboard.changeCount == copyCount else {
+                    preview.showStatus(self.strings(.clipboardChanged))
+                    return
+                }
                 guard ClipboardImage.writeWithDeferredTIFF(png: prepared.png, to: self.pasteboard) else {
                     preview.showStatus(self.strings(.clipboardError))
                     return

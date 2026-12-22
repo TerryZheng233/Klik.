@@ -4,6 +4,37 @@ import XCTest
 
 final class SettingsLayoutTests: XCTestCase {
     @MainActor
+    func testHistoryCaptionsFollowTheSliderKnobAtEveryStop() throws {
+        _ = NSApplication.shared
+        for language in [LanguagePreference.english, .simplifiedChinese] {
+            let strings = AppStrings(language: language.resolve())
+            let setup = ShortcutSetup(shortcut: .defaultShortcut, firstRun: false, issue: nil,
+                language: language, changeLanguage: { _ in }, historyLimit: 10,
+                changeHistoryLimit: { _ in }, startPractice: { _ in }, save: { _ in }, didClose: {})
+            defer { setup.close() }
+            let root = try XCTUnwrap(setup.window?.contentView)
+            root.layoutSubtreeIfNeeded()
+            let controls = descendants(root)
+            let slider = try XCTUnwrap(controls.compactMap { $0 as? NSSlider }.first)
+            let cell = try XCTUnwrap(slider.cell as? NSSliderCell)
+            let bitmap = try XCTUnwrap(slider.bitmapImageRepForCachingDisplay(in: slider.bounds))
+            for (index, limit) in KlikPreferences.historyLimits.enumerated() {
+                let caption = limit == 0 ? strings(.historyOff) : String(limit)
+                let label = try XCTUnwrap(controls.compactMap { $0 as? NSTextField }.first { $0.stringValue == caption })
+                slider.integerValue = index
+                slider.cacheDisplay(in: slider.bounds, to: bitmap)
+                let knob = cell.knobRect(flipped: slider.isFlipped)
+                XCTAssertEqual(label.convert(label.bounds, to: slider).midX, knob.midX, accuracy: 0.5)
+            }
+        }
+    }
+
+    @MainActor
+    private func descendants(_ view: NSView) -> [NSView] {
+        [view] + view.subviews.flatMap(descendants)
+    }
+
+    @MainActor
     func testShortcutActionIsNextToShortcutInBothLanguages() throws {
         _ = NSApplication.shared
         for preference in [LanguagePreference.english, .simplifiedChinese] {
@@ -13,10 +44,9 @@ final class SettingsLayoutTests: XCTestCase {
                 changeHistoryLimit: { _ in }, startPractice: { _ in }, save: { _ in }, didClose: {})
             let root = try XCTUnwrap(setup.window?.contentView)
             root.layoutSubtreeIfNeeded()
-            func descendants(_ view: NSView) -> [NSView] {
-                [view] + view.subviews.flatMap(descendants)
-            }
             let views = descendants(root)
+            let ambiguous = views.filter { $0.hasAmbiguousLayout }
+            XCTAssertTrue(ambiguous.isEmpty, "Ambiguous settings layout: \(ambiguous.map { type(of: $0) })")
             let title = try XCTUnwrap(views.compactMap { $0 as? NSTextField }.first { $0.stringValue == strings(.shortcut) })
             let record = try XCTUnwrap(views.compactMap { $0 as? NSButton }.first { $0.title == strings(.recordShortcut) })
             XCTAssertNil(views.compactMap { $0 as? NSButton }.first { $0.title == strings(.practiceReplay) })

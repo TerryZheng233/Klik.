@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import UniformTypeIdentifiers
 
 final class CaptureHistory {
     struct PendingRecord {
@@ -14,10 +15,12 @@ final class CaptureHistory {
     private let lock = NSRecursiveLock()
     private final class ThumbnailEntry {
         let image: NSImage
+        let fileNumber: NSNumber?
         let modified: Date?
         let size: Int?
-        init(image: NSImage, modified: Date?, size: Int?) {
+        init(image: NSImage, fileNumber: NSNumber?, modified: Date?, size: Int?) {
             self.image = image
+            self.fileNumber = fileNumber
             self.modified = modified
             self.size = size
         }
@@ -123,22 +126,31 @@ final class CaptureHistory {
         }
     }
 
-    func clipboardPNG(_ url: URL) throws -> Data {
-        let png = try Data(contentsOf: url)
-        guard let source = CGImageSourceCreateWithData(png as CFData, nil),
+    private func loadPNG(_ url: URL, options: Data.ReadingOptions = []) throws -> (data: Data, source: CGImageSource) {
+        let png = try Data(contentsOf: url, options: options)
+        // ImageIO reports a complete source for a truncated PNG if its header
+        // survives. Klik's encoder always finishes with this 12-byte IEND chunk.
+        let end: [UInt8] = [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+        guard png.suffix(end.count).elementsEqual(end),
+              let source = CGImageSourceCreateWithData(png as CFData, nil),
+              CGImageSourceGetType(source) as String? == UTType.png.identifier,
               CGImageSourceGetStatus(source) == .statusComplete,
               CGImageSourceGetCount(source) > 0 else { throw CocoaError(.fileReadCorruptFile) }
-        return png
+        return (png, source)
+    }
+
+    func readPNG(_ url: URL) throws -> Data {
+        try loadPNG(url).data
     }
 
     func copy(_ url: URL, to pasteboard: NSPasteboard = .general) throws {
-        guard ClipboardImage.writeWithDeferredTIFF(png: try clipboardPNG(url), to: pasteboard) else {
+        guard ClipboardImage.writeWithDeferredTIFF(png: try readPNG(url), to: pasteboard) else {
             throw CocoaError(.fileReadCorruptFile)
         }
     }
 
     func preview(_ url: URL, maxPixelSize: Int = 1024) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        guard let source = try? loadPNG(url, options: .mappedIfSafe).source else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
@@ -148,22 +160,19 @@ final class CaptureHistory {
 
     func thumbnail(_ url: URL) -> NSImage? {
         let attributes = try? files.attributesOfItem(atPath: url.path)
+        let fileNumber = attributes?[.systemFileNumber] as? NSNumber
         let modified = attributes?[.modificationDate] as? Date
         let fileSize = (attributes?[.size] as? NSNumber)?.intValue
-        if let cached = thumbnails.object(forKey: url as NSURL), attributes != nil,
+        if let cached = thumbnails.object(forKey: url as NSURL), let fileNumber, cached.fileNumber == fileNumber,
            cached.modified == modified, cached.size == fileSize {
             return cached.image
         }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: 96
-              ] as CFDictionary) else { return nil }
+        guard let image = preview(url, maxPixelSize: 96) else { return nil }
         let scale = min(48.0 / CGFloat(image.width), 36.0 / CGFloat(image.height))
         let thumbnail = NSImage(cgImage: image, size: NSSize(width: CGFloat(image.width) * scale,
                                                           height: CGFloat(image.height) * scale))
         if attributes != nil {
-            thumbnails.setObject(ThumbnailEntry(image: thumbnail, modified: modified,
+            thumbnails.setObject(ThumbnailEntry(image: thumbnail, fileNumber: fileNumber, modified: modified,
                                                 size: fileSize), forKey: url as NSURL)
         }
         return thumbnail

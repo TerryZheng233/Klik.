@@ -67,7 +67,6 @@ enum UIKey: String, CaseIterable {
     case practiceConfirm
     case windowSnapHint
     case windowSnapActive
-    case windowCapturePending
     case windowCaptureFailed
     case next
     case back
@@ -138,6 +137,7 @@ enum UIKey: String, CaseIterable {
     case scrollBottomUnavailable
     case scrollUnaligned
     case scrollLimit
+    case scrollPreviewLimit
     case scrollFinishing
     case scrollPartial
     case scrollSourceFailed
@@ -180,6 +180,7 @@ enum UIKey: String, CaseIterable {
     case textPlaceholder
     case renderError
     case clipboardError
+    case clipboardChanged
     case downloadError
     case menuSettings
     case menuHistory

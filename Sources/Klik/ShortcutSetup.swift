@@ -385,12 +385,10 @@ final class ShortcutSetup: NSWindowController, NSWindowDelegate {
                                            size: 11, weight: .medium, color: KlikTheme.mutedInk))
         }
         row.addArrangedSubview(words)
-        if step != .settings {
-            let spacer = NSView()
-            spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            row.addArrangedSubview(spacer)
-            row.addArrangedSubview(languagePicker())
-        }
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(spacer)
+        if step != .settings { row.addArrangedSubview(languagePicker()) }
         return row
     }
 
@@ -476,7 +474,8 @@ final class ShortcutSetup: NSWindowController, NSWindowDelegate {
             let sliderContent = stack(.vertical, spacing: 1)
             sliderContent.alignment = .centerX
             let slider = NSSlider()
-            slider.cell = ForestSliderCell()
+            let sliderCell = ForestSliderCell()
+            slider.cell = sliderCell
             slider.minValue = 0
             slider.maxValue = Double(KlikPreferences.historyLimits.count - 1)
             slider.doubleValue = Double(KlikPreferences.historyLimits.firstIndex(of: historyLimit) ?? 2)
@@ -493,10 +492,14 @@ final class ShortcutSetup: NSWindowController, NSWindowDelegate {
             ticks.translatesAutoresizingMaskIntoConstraints = false
             ticks.widthAnchor.constraint(equalToConstant: settingsControlWidth).isActive = true
             ticks.heightAnchor.constraint(equalToConstant: 14).isActive = true
+            // The knob's centre stops half a knob width short of either edge.
+            let travel = settingsControlWidth - sliderCell.knobThickness
+            let step = travel / CGFloat(max(1, slider.numberOfTickMarks - 1))
             for (index, limit) in KlikPreferences.historyLimits.enumerated() {
                 let tick = label(limit == 0 ? strings(.historyOff) : String(limit), size: 10, color: KlikTheme.mutedInk)
                 tick.alignment = .center
-                tick.frame = CGRect(x: CGFloat(index) * settingsControlWidth / 4 - 15, y: 0, width: 30, height: 14)
+                let centre = sliderCell.knobThickness / 2 + CGFloat(index) * step
+                tick.frame = CGRect(x: centre - 15, y: 0, width: 30, height: 14)
                 ticks.addSubview(tick)
             }
             sliderContent.addArrangedSubview(ticks)
@@ -633,6 +636,7 @@ final class ShortcutSetup: NSWindowController, NSWindowDelegate {
         let stack = NSStackView()
         stack.orientation = orientation
         stack.alignment = orientation == .vertical ? .leading : .centerY
+        if orientation == .vertical { stack.setHuggingPriority(.required, for: .vertical) }
         stack.spacing = spacing
         stack.translatesAutoresizingMaskIntoConstraints = false
         return stack

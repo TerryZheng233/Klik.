@@ -66,6 +66,7 @@
 "textPlaceholder" = "Type something…";
 "renderError" = "Couldn’t create the image. Try a smaller selection.";
 "clipboardError" = "Couldn’t copy the image. Try again or save it.";
+"clipboardChanged" = "Clipboard changed. Copy again to replace it.";
 "downloadError" = "Couldn’t save. Check the folder and permissions, then retry or copy the image.";
 "practicePress" = "PRESS TO START";
 "practiceStart" = "Start Practice";
@@ -91,7 +92,6 @@
 "practiceConfirm" = "Copy to the clipboard and finish. Enter does the same.";
 "windowSnapHint" = "Hold space to select a window";
 "windowSnapActive" = "Click a window to select it  ·  Release Space to go back";
-"windowCapturePending" = "Capturing window…";
 "windowCaptureFailed" = "Couldn’t capture this window. Select it again or drag to capture the screen.";
 "menuSettings" = "Settings…";
 "menuHistory" = "Recent Screenshots";
@@ -185,6 +185,7 @@
 "scrollProgress" = "%lld px tall. Keep scrolling or click Done.";
 "scrollUnaligned" = "Can’t match this view. Return to a captured section, then scroll slowly.";
 "scrollLimit" = "Maximum image size reached. Click Done to review the captured section.";
+"scrollPreviewLimit" = "The screenshot reached the size limit. This preview shows the part captured.";
 "scrollFinishing" = "Stitching the final image…";
 "scrollPartial" = "The last view couldn’t be aligned. This preview ends at the last matched section.";
 "scrollSourceFailed" = "Screen capture was interrupted.";

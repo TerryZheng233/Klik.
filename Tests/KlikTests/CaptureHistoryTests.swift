@@ -127,6 +127,27 @@ final class CaptureHistoryTests: XCTestCase {
         }
     }
 
+    func testHistoryRejectsTruncatedAndMislabelledImagesBeforeCopying() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let history = CaptureHistory(directory: directory)
+        let context = try XCTUnwrap(CaptureImage.bitmap(width: 48, height: 48))
+        let image = try XCTUnwrap(context.makeImage())
+        let png = try XCTUnwrap(CaptureImage.png(image))
+        let jpeg = try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [:]))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("Keep this", forType: .string)
+        for data in [jpeg, png.dropLast(20)] {
+            try history.record(data)
+            let url = try XCTUnwrap(history.entries().first)
+            XCTAssertThrowsError(try history.copy(url, to: board))
+            XCTAssertEqual(board.string(forType: .string), "Keep this")
+            XCTAssertNil(history.thumbnail(url))
+            XCTAssertNil(history.preview(url))
+        }
+    }
+
     func testHistoryCopiesImageToIndependentPasteboard() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("KlikHistoryTest-\(UUID().uuidString)", isDirectory: true)

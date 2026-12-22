@@ -130,6 +130,38 @@ final class CaptureTests: XCTestCase {
         XCTAssertEqual(exported.colorSpace?.name, colorSpace.name)
     }
 
+    func testVisibleWindowKeepsFrozenVideoPixelsWithoutCopyingThroughTransparentAreas() throws {
+        let display = try makeImage(width: 160, height: 120) { context in
+            context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 160, height: 120))
+        }
+        let window = try makeImage(width: 82, height: 48) { context in
+            context.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 82, height: 48))
+            context.clear(CGRect(x: 0, y: 32, width: 24, height: 16))
+            context.setFillColor(CGColor(red: 0, green: 1, blue: 0, alpha: 0.5))
+            context.fill(CGRect(x: 12, y: 32, width: 12, height: 16))
+        }
+        let desktop = CaptureImage(image: display, size: CGSize(width: 80, height: 60))
+        let rect = CGRect(x: 15, y: 10, width: 41, height: 24)
+        let visible = WindowSnap(id: 5, frame: rect, source: .visibleWindow)
+        let result = try XCTUnwrap(desktop.windowImage(for: visible, isolated: window))
+        XCTAssertEqual(result.width, 82)
+        XCTAssertEqual(result.height, 48)
+        XCTAssertEqual(try rgba(result, x: 3, y: 4), [0, 0, 0, 0])
+        XCTAssertEqual(try rgba(result, x: 16, y: 4), try rgba(window, x: 16, y: 4))
+        let expected = try XCTUnwrap(display.cropping(to: rect.applying(.init(scaleX: 2, y: 2))))
+        for (x, y) in [(3, 44), (40, 20)] {
+            XCTAssertEqual(try rgba(result, x: x, y: y), try rgba(expected, x: x, y: y))
+            XCTAssertNotEqual(try rgba(result, x: x, y: y), try rgba(window, x: x, y: y))
+        }
+        XCTAssertNil(desktop.windowImage(for: visible, isolated: nil))
+
+        let obscured = WindowSnap(id: 5, frame: rect, source: .isolatedWindow)
+        XCTAssertTrue(desktop.windowImage(for: obscured, isolated: window) === window)
+        XCTAssertNil(desktop.windowImage(for: obscured, isolated: nil))
+    }
+
     func testWindowExportUsesNativePixelsAndMarksAtItsPreviewPosition() throws {
         let source = try makeImage(width: 200, height: 140) { context in
             context.setFillColor(CGColor(red: 0, green: 1, blue: 0, alpha: 1))

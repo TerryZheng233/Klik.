@@ -6,13 +6,13 @@ struct CaptureSnapshots {
         case window(CGWindowID)
     }
 
-    private struct CompletedCapture: Sendable {
-        let source: Source
-        let image: Result<CGImage, Error>
+    private enum CompletedCapture: Sendable {
+        case display(CGDirectDisplayID, CGImage)
+        case window(CGWindowID, CGImage?)
     }
 
     let displays: [CGDirectDisplayID: CGImage]
-    private let windows: [CGWindowID: Result<CGImage, Error>]
+    let windows: [CGWindowID: CGImage]
 
     static func prepare(displayIDs: [CGDirectDisplayID], windowIDs: [CGWindowID],
                         capture: @escaping @MainActor @Sendable (Source) async throws -> CGImage) async throws -> Self {
@@ -21,16 +21,17 @@ struct CaptureSnapshots {
         return try await withThrowingTaskGroup(of: CompletedCapture.self) { group in
             var pending = requests.makeIterator()
             var displays: [CGDirectDisplayID: CGImage] = [:]
-            var windows: [CGWindowID: Result<CGImage, Error>] = [:]
+            var windows: [CGWindowID: CGImage] = [:]
 
             func schedule(_ source: Source) {
                 group.addTask {
-                    do {
-                        let image = try await capture(source)
-                        return CompletedCapture(source: source, image: .success(image))
-                    } catch {
-                        if case .display = source { throw error }
-                        return CompletedCapture(source: source, image: .failure(error))
+                    switch source {
+                    case .display(let id):
+                        return .display(id, try await capture(source))
+                    case .window(let id):
+                        // An unavailable window must not abort the display capture
+                        // or trigger a retry from a later frame when selected.
+                        return .window(id, try? await capture(source))
                     }
                 }
             }
@@ -40,19 +41,13 @@ struct CaptureSnapshots {
                 if let source = pending.next() { schedule(source) }
             }
             while let completed = try await group.next() {
-                switch completed.source {
-                case .display(let id): displays[id] = try completed.image.get()
-                case .window(let id): windows[id] = completed.image
+                switch completed {
+                case .display(let id, let image): displays[id] = image
+                case .window(let id, let image): windows[id] = image
                 }
                 if let source = pending.next() { schedule(source) }
             }
             return Self(displays: displays, windows: windows)
         }
-    }
-
-    func windowImage(for id: CGWindowID, otherwise capture: () async throws -> CGImage) async throws -> CGImage {
-        // Recapturing a failed early snapshot after activation would change the window's focus state.
-        if let saved = windows[id] { return try saved.get() }
-        return try await capture()
     }
 }

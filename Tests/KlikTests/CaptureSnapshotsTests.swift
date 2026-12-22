@@ -4,35 +4,47 @@ import XCTest
 
 final class CaptureSnapshotsTests: XCTestCase {
     @MainActor
-    func testForegroundImageIsFrozenBeforeFocusChangesAndOtherWindowsRemainCapturable() async throws {
+    func testBothForegroundAndBackgroundWindowsUseOnlyTheirInitialFrame() async throws {
         let active = try image(width: 20)
-        let inactive = try image(width: 10)
-        var earlyCalls = 0
-        let frozen = try await CaptureSnapshots.prepare(displayIDs: [], windowIDs: [1, 1]) { _ in
-            earlyCalls += 1
-            return active
+        let background = try image(width: 10)
+        let later = try image(width: 30)
+        var live: [CGWindowID: CGImage] = [1: active, 2: background]
+        let frozen = try await CaptureSnapshots.prepare(displayIDs: [], windowIDs: [1, 1, 2]) { source in
+            guard case .window(let id) = source else { throw CocoaError(.fileReadUnknown) }
+            return try XCTUnwrap(live[id])
         }
-        let captured = try await frozen.windowImage(for: 1) { inactive }
-        XCTAssertEqual(captured.width, 20)
-        XCTAssertEqual(earlyCalls, 1)
-        let other = try await frozen.windowImage(for: 2) { inactive }
-        XCTAssertEqual(other.width, 10)
+        live = [1: later, 2: later, 3: later]
+        XCTAssertTrue(frozen.windows[1] === active)
+        XCTAssertTrue(frozen.windows[2] === background)
+        XCTAssertNil(frozen.windows[3])
     }
 
     @MainActor
-    func testFailedEarlyCaptureDoesNotSilentlyReturnAnInactiveImage() async throws {
+    func testFailedWindowIsUnavailableWithoutLosingTheDisplayOrRetrying() async throws {
         enum Failure: Error { case unavailable }
-        let frozen = try await CaptureSnapshots.prepare(displayIDs: [], windowIDs: [1]) { _ in throw Failure.unavailable }
-        var fallbackCalled = false
-        do {
-            _ = try await frozen.windowImage(for: 1) {
-                fallbackCalled = true
-                return try self.image(width: 10)
-            }
-            XCTFail("Expected the original capture failure")
-        } catch Failure.unavailable {
-            XCTAssertFalse(fallbackCalled)
+        let display = try image(width: 20)
+        var attempts = 0
+        let frozen = try await CaptureSnapshots.prepare(displayIDs: [1], windowIDs: [1, 1]) { source in
+            if case .display = source { return display }
+            attempts += 1
+            throw Failure.unavailable
         }
+        XCTAssertTrue(frozen.displays[1] === display)
+        XCTAssertNil(frozen.windows[1])
+        XCTAssertEqual(attempts, 1)
+    }
+
+    @MainActor
+    func testMissingDisplayAbortsTheCapture() async throws {
+        enum Failure: Error { case unavailable }
+        let image = try image(width: 20)
+        do {
+            _ = try await CaptureSnapshots.prepare(displayIDs: [1, 2], windowIDs: [2]) { source in
+                if source == .display(2) { throw Failure.unavailable }
+                return image
+            }
+            XCTFail("A partial set of displays cannot be presented")
+        } catch Failure.unavailable {}
     }
 
     @MainActor

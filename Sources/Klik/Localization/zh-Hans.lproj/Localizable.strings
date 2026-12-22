@@ -66,6 +66,7 @@
 "textPlaceholder" = "输入文字…";
 "renderError" = "无法生成截图，请缩小选区后重试。";
 "clipboardError" = "无法写入剪贴板，请重试或点击下载。";
+"clipboardChanged" = "剪贴板内容已变。再复制一次可覆盖。";
 "downloadError" = "保存失败。请检查文件夹和访问权限后重试，或先复制图片。";
 "practicePress" = "按下快捷键开始";
 "practiceStart" = "开始练习";
@@ -91,7 +92,6 @@
 "practiceConfirm" = "复制到剪贴板并完成截图。按 Enter 效果相同。";
 "windowSnapHint" = "按住空格键选择窗口";
 "windowSnapActive" = "单击选中窗口  ·  松开空格返回";
-"windowCapturePending" = "正在截取窗口…";
 "windowCaptureFailed" = "无法截取此窗口。请重新选中窗口，或拖动框选屏幕。";
 "menuSettings" = "设置…";
 "menuHistory" = "最近截图";
@@ -185,6 +185,7 @@
 "scrollProgress" = "已拼接 %lld 像素高。可以继续滚动，或点「完成」。";
 "scrollUnaligned" = "当前画面对不上。请滚回已截到的位置，再慢慢滚动。";
 "scrollLimit" = "已达到长图大小上限。点「完成」查看已截取的部分。";
+"scrollPreviewLimit" = "已达到长图大小上限。预览中显示的是已截取的部分。";
 "scrollFinishing" = "正在拼接长图…";
 "scrollPartial" = "最后的画面无法对齐。预览显示截至上一次成功拼接的内容。";
 "scrollSourceFailed" = "屏幕截取已中断。";

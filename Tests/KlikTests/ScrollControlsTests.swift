@@ -163,6 +163,40 @@ final class ScrollControlsTests: XCTestCase {
         }
     }
     @MainActor
+    func testLongPreviewMessagesFitInBothLanguagesWithoutHidingAnyControls() throws {
+        _ = NSApplication.shared
+        let image = try XCTUnwrap(CaptureImage.bitmap(width: 650, height: 1500)?.makeImage())
+        for language in InterfaceLanguage.allCases {
+            let strings = AppStrings(language: language)
+            for width in [480, 640, 1440] {
+                let screen = CGRect(x: -4000, y: -4000, width: width, height: 640)
+                let preview = ScrollCapturePreview(image: image, axis: .vertical, screenFrame: screen,
+                                                   strings: strings, message: .scrollPartial)
+                defer { preview.orderOut(nil) }
+                let surface = try XCTUnwrap(preview.contentView?.subviews.first)
+                let toolbar = try XCTUnwrap(surface.subviews.first { $0.identifier?.rawValue == "scrollPreviewToolbar" })
+                let labels = surface.subviews.compactMap { $0 as? NSTextField }
+                let message = try XCTUnwrap(labels.first { $0.stringValue == strings(.scrollPartial) })
+                let viewport = try XCTUnwrap(surface.subviews.first { $0.subviews.contains { $0 is NSScrollView } })
+                let initialFrame = viewport.frame
+                for key in [UIKey.scrollPartial, .clipboardChanged, .downloadError, .scrollPartial] {
+                    preview.showStatus(strings(key))
+                    let required = try XCTUnwrap(message.cell).cellSize(forBounds:
+                        CGRect(x: 0, y: 0, width: message.bounds.width, height: 500))
+                    XCTAssertGreaterThanOrEqual(message.bounds.height, ceil(required.height))
+                    XCTAssertTrue(surface.bounds.contains(message.frame))
+                    XCTAssertFalse(message.frame.intersects(toolbar.frame))
+                    XCTAssertFalse(message.frame.intersects(viewport.frame))
+                    for label in labels where label !== message && !label.isHidden {
+                        XCTAssertFalse(message.frame.intersects(label.frame))
+                    }
+                }
+                XCTAssertEqual(viewport.frame, initialFrame)
+            }
+        }
+    }
+
+    @MainActor
     func testEscapeHotKeyIsReleasedWhenScrollingEnds() throws {
         _ = NSApplication.shared
         let screen = CGRect(x: -3000, y: -3000, width: 1000, height: 800)

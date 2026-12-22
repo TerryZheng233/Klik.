@@ -6,6 +6,8 @@ final class ScrollCapturePreview: NSPanel {
     var onExport: ((CaptureView.Destination, CGImage) -> Void)?
     private var canvas: CaptureView!
     private let scroll = NSScrollView()
+    private let imageWell = NSView()
+    private var imageFrame = CGRect.zero
     private let dimensions = NSTextField(labelWithString: "")
     private let sizeHint = NSTextField(labelWithString: "")
     private let status = NSTextField(wrappingLabelWithString: "")
@@ -50,11 +52,17 @@ final class ScrollCapturePreview: NSPanel {
         let stacksFooter = inlineWidth < max(dimensions.intrinsicContentSize.width, sizeHint.intrinsicContentSize.width)
         let toolbarOffset: CGFloat = stacksFooter ? 44 : 0
         let footerHeight = 54 + toolbarOffset
-        let imageFrame = CGRect(x: inset, y: inset + footerHeight,
-                                width: size.width - 2 * inset, height: size.height - footerHeight - 2 * inset)
-        let imageWell = NSView(frame: imageFrame)
+        imageFrame = CGRect(x: inset, y: inset + footerHeight,
+                            width: size.width - 2 * inset, height: size.height - footerHeight - 2 * inset)
+        imageWell.frame = imageFrame
         KlikTheme.styleCaptureImage(imageWell)
         root.addSubview(imageWell)
+
+        status.font = .systemFont(ofSize: 12)
+        status.textColor = KlikTheme.overlayInk
+        status.isHidden = true
+        root.addSubview(status)
+        if let message { showStatus(strings(message == .scrollLimit ? .scrollPreviewLimit : message)) }
 
         scroll.frame = imageWell.bounds
         scroll.identifier = NSUserInterfaceItemIdentifier("scrollPreviewImage")
@@ -105,13 +113,6 @@ final class ScrollCapturePreview: NSPanel {
         sizeHint.toolTip = strings(.scrollSizeHint)
         sizeHint.frame = CGRect(x: inset, y: labelMidY - 15, width: labelWidth, height: 16)
         root.addSubview(sizeHint)
-        status.font = .systemFont(ofSize: 11)
-        status.textColor = KlikTheme.overlayMuted
-        status.maximumNumberOfLines = 2
-        status.frame = CGRect(x: inset, y: 11, width: labelWidth, height: 27)
-        status.isHidden = true
-        root.addSubview(status)
-        if let message { showStatus(strings(message)) }
     }
 
     func present(replacing previous: NSPanel? = nil) {
@@ -134,14 +135,21 @@ final class ScrollCapturePreview: NSPanel {
     }
 
     func showStatus(_ message: String) {
-        sizeHint.isHidden = true
         status.stringValue = message
         status.toolTip = message
         status.isHidden = false
-        dimensions.frame.origin.y = status.frame.maxY + 2
+        // Reserve a full-width row. The space beside the tools only fits the
+        // dimensions and gesture hint, particularly on a narrow display.
+        let height = ceil(status.cell?.cellSize(forBounds: imageFrame).height ?? 16) + 2
+        status.frame = CGRect(x: imageFrame.minX, y: imageFrame.minY - 4, width: imageFrame.width, height: height)
+        let bottom = status.frame.maxY + 10
+        imageWell.frame = CGRect(x: imageFrame.minX, y: bottom, width: imageFrame.width,
+                                 height: max(1, imageFrame.maxY - bottom))
+        scroll.frame = imageWell.bounds
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .flagsChanged { canvas.selectionModifiersChanged(event.modifierFlags) }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if event.type == .scrollWheel {
             if modifiers == .command {
@@ -172,9 +180,7 @@ final class ScrollCapturePreview: NSPanel {
                     return
                 }
             case kVK_Escape where modifiers.isEmpty:
-                if canvas.isCropping { canvas.cancelCrop() }
-                else if canvas.isEditingText { canvas.cancelActiveTextEditing() }
-                else { onCancel?() }
+                if !event.isARepeat { canvas.handleEscape() }
                 return
             case kVK_Delete, kVK_ForwardDelete:
                 if modifiers.isEmpty && !canvas.isEditingText && canvas.deleteSelectedMark() { return }

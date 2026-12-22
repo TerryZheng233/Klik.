@@ -194,6 +194,25 @@ final class HistoryPopoverTests: XCTestCase {
     }
 
     @MainActor
+    func testLeavingAHistoryRowCancelsItsDeleteConfirmation() async throws {
+        try await withHistoryPopover { popover, history, _ in
+            let entries = try history.entries()
+            let (first, second) = try historyRows(in: popover)
+            let scroll = try XCTUnwrap(first.enclosingScrollView)
+            let delete = try button("deleteHistory:", in: first)
+            scroll.mouseMoved(with: try hoverEvent(over: first))
+            delete.performClick(nil)
+            assertConfirmation(delete, strings: KlikPreferences().strings)
+            scroll.mouseMoved(with: try hoverEvent(over: second))
+            scroll.mouseMoved(with: try hoverEvent(over: first))
+            XCTAssertEqual(delete.imagePosition, .imageOnly)
+            delete.performClick(nil)
+            XCTAssertEqual(try history.entries(), entries)
+            assertConfirmation(delete, strings: KlikPreferences().strings)
+        }
+    }
+
+    @MainActor
     func testSingleDeleteAndClearUseTextConfirmationAndPreviewMatchesTheList() async throws {
         try await withHistoryPopover { popover, history, _ in
             let strings = KlikPreferences().strings

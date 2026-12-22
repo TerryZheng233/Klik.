@@ -49,9 +49,9 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
     private let imageCard: RecognitionImageView
     private let imageSize: CGSize
     private let titleLabel = NSTextField(labelWithString: "")
-    private let statusLabel = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let scrollView = NSScrollView()
-    private let textView = NSTextView()
+    private let textView = CaptureTextView()
     private var recognizedText: String?
     private var editedTextNeedsReview = false
     private let markupToolbar = NSVisualEffectView()
@@ -109,7 +109,7 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
         statusLabel.stringValue = strings(.ocrLoading)
         statusLabel.font = .systemFont(ofSize: 12)
         statusLabel.textColor = KlikTheme.overlayMuted
-        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.lineBreakMode = .byWordWrapping
         card.addSubview(statusLabel)
         scrollView.hasVerticalScroller = true
         scrollView.identifier = NSUserInterfaceItemIdentifier("ocrEditorScroll")
@@ -120,6 +120,7 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
         scrollView.backgroundColor = KlikTheme.overlayCanvas
         KlikTheme.styleCaptureImage(scrollView)
         textView.isRichText = false
+        textView.allowsUndo = true
         textView.backgroundColor = KlikTheme.overlayCanvas
         textView.textColor = KlikTheme.overlayInk
         textView.insertionPointColor = KlikTheme.accent
@@ -188,7 +189,7 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
     required init?(coder: NSCoder) { nil }
 
     // Consume background clicks so they cannot reach the selection canvas behind this view.
-    override func mouseDown(with event: NSEvent) { palette.isHidden = true }
+    override func mouseDown(with event: NSEvent) { dismissPopover() }
     override func mouseDragged(with event: NSEvent) {}
     override func mouseUp(with event: NSEvent) {}
 
@@ -202,6 +203,7 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
     }
 
     func isEditingText(_ responder: NSResponder?) -> Bool { responder === textView }
+    var isConfirmingRefresh: Bool { !refreshConfirmation.isHidden }
     var isEditingMarkupText: Bool { imageCard.isEditingMarkupText }
     func commitMarkupText() { imageCard.commitText() }
     func cancelMarkupText() { imageCard.cancelText() }
@@ -219,6 +221,17 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
     func setMosaicStyle(_ style: MosaicStyle) { mosaicOptions.select(style) }
     func hideMosaicOptions() { mosaicOptions.isHidden = true }
     func showMosaicOptions() { mosaicOptions.isHidden = false; needsLayout = true }
+    @discardableResult
+    func dismissPopover() -> Bool {
+        if !refreshConfirmation.isHidden {
+            cancelRefreshConfirmation()
+            return true
+        }
+        guard !palette.isHidden || !mosaicOptions.isHidden else { return false }
+        palette.isHidden = true
+        mosaicOptions.isHidden = true
+        return true
+    }
     func setCanPickCoverColor(_ available: Bool) { mosaicOptions.setCanPickColor(available); needsLayout = true }
     func refreshConfirmationContains(_ point: CGPoint) -> Bool {
         !refreshConfirmation.isHidden && refreshConfirmation.frame.contains(card.convert(point, from: self))
@@ -252,6 +265,17 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
         }
         if markupUndo.isEnabled != canUndo { markupUndo.isEnabled = canUndo }
         if markupRedo.isEnabled != canRedo { markupRedo.isEnabled = canRedo }
+    }
+
+    func setExporting(_ exporting: Bool) {
+        if exporting {
+            cancelRefreshConfirmation()
+            palette.isHidden = true
+            mosaicOptions.isHidden = true
+        }
+        for button in markupButtons + [colorButton, saveButton, confirmButton] {
+            button.isEnabled = !exporting
+        }
     }
 
     private func buildMarkupToolbar() {
@@ -382,8 +406,12 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
         let buttonSize = KlikTheme.controlHeight
         // NSVisualEffectView uses an unflipped coordinate system.
         titleLabel.frame = CGRect(x: 16, y: height - 34, width: width - 32, height: 20)
-        statusLabel.frame = CGRect(x: 16, y: height - 52, width: width - 32, height: 16)
-        let headerHeight: CGFloat = statusLabel.isHidden ? 42 : 60
+        let statusBounds = CGRect(x: 0, y: 0, width: max(1, width - 32), height: height)
+        let measured = ceil(statusLabel.cell?.cellSize(forBounds: statusBounds).height ?? 16)
+        // Keep a line of editable text visible even for shallow landscape captures.
+        let statusHeight = max(16, min(measured, height - 128))
+        statusLabel.frame = CGRect(x: 16, y: height - 36 - statusHeight, width: statusBounds.width, height: statusHeight)
+        let headerHeight: CGFloat = statusLabel.isHidden ? 42 : 44 + statusHeight
         scrollView.frame = CGRect(x: 16, y: 50, width: max(1, width - 32),
                                   height: max(1, height - 50 - headerHeight))
         textView.minSize = NSSize(width: 0, height: scrollView.contentSize.height)
@@ -408,16 +436,14 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
         refreshConfirmCancel.frame = CGRect(x: 7, y: 5, width: cancelWidth, height: KlikTheme.controlHeight)
         refreshConfirmReplace.frame = CGRect(x: refreshConfirmCancel.frame.maxX + 6, y: 5, width: replaceWidth, height: KlikTheme.controlHeight)
         markupToolbar.frame = placement.toolbar
+        let buttons = markupButtons + [colorButton, markupUndo, markupRedo, saveButton, cancelButton, confirmButton]
+        MarkupToolbarLayout.arrange(buttons: buttons, width: placement.toolbar.width)
         let paletteWidth: CGFloat = 10 + 27 * CGFloat(Ink.allCases.count + 1)
         let paletteX = max(5, min(placement.toolbar.minX + colorButton.frame.midX - paletteWidth / 2,
                                   bounds.width - paletteWidth - 5))
         let below = placement.toolbar.maxY + 6
         let paletteY = below + 35 <= bounds.maxY - 5 ? below : max(5, placement.toolbar.minY - 41)
         palette.frame = CGRect(x: paletteX, y: paletteY, width: paletteWidth, height: 35)
-        let buttons = markupButtons + [colorButton, markupUndo, markupRedo, saveButton, cancelButton, confirmButton]
-        MarkupToolbarLayout.arrange(buttons: buttons, width: placement.toolbar.width)
-        palette.frame.origin.x = max(5, min(placement.toolbar.minX + colorButton.frame.midX - paletteWidth / 2,
-                                            bounds.width - paletteWidth - 5))
         let anchor = markupButtons[Tool.allCases.firstIndex(of: .mosaic)!].frame.midX
         let optionsX = max(5, min(placement.toolbar.minX + anchor - mosaicOptions.frame.width / 2,
                                   bounds.maxX - mosaicOptions.frame.width - 5))
@@ -448,6 +474,7 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
     }
 
     func textDidChange(_ notification: Notification) {
+        cancelRefreshConfirmation()
         updateCopyButton()
     }
 
@@ -462,6 +489,7 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
 
     func preserveEditedTextForChangedImage(isDrawing: Bool) -> Bool {
         guard hasUserEdits else { return false }
+        cancelRefreshConfirmation()
         editedTextNeedsReview = true
         statusLabel.textColor = KlikTheme.danger
         statusLabel.stringValue = strings(.ocrEditedImageChanged)
@@ -476,7 +504,7 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
     func showResult(_ text: String, emptyMessage: String) {
         recognizedText = text
         editedTextNeedsReview = false
-        textView.string = text
+        textView.replaceText(text)
         setEditorEnabled(!text.isEmpty)
         refreshButton.isEnabled = true
         statusLabel.textColor = KlikTheme.overlayMuted
@@ -489,7 +517,7 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
     func showLoading(preservingText: Bool = false) {
         if !preservingText {
             recognizedText = nil
-            textView.string = ""
+            textView.replaceText("")
         }
         setEditorEnabled(false)
         refreshButton.isEnabled = false
@@ -502,10 +530,10 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
 
     func showError(_ message: String, preservingText: Bool = false) {
         statusLabel.textColor = KlikTheme.overlayMuted
-        statusLabel.toolTip = nil
+        statusLabel.toolTip = message
         statusLabel.stringValue = message
         statusLabel.isHidden = false
-        if !preservingText { textView.string = "" }
+        if !preservingText { textView.replaceText("") }
         setEditorEnabled(preservingText)
         refreshButton.isEnabled = true
         layoutControls()
@@ -513,7 +541,7 @@ final class TextRecognitionView: NSView, NSTextViewDelegate {
 
     func showStatus(_ message: String) {
         statusLabel.textColor = KlikTheme.overlayMuted
-        statusLabel.toolTip = nil
+        statusLabel.toolTip = message
         statusLabel.stringValue = message
         statusLabel.isHidden = false
         layoutControls()

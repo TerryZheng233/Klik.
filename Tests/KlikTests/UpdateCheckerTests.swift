@@ -2,6 +2,13 @@ import XCTest
 @testable import Klik
 
 final class UpdateCheckerTests: XCTestCase {
+    func testUnpublishedAndPreviewReleasesAreNotOfferedAsStableUpdates() {
+        for flag in ["draft", "prerelease"] {
+            let data = Data("{\"tag_name\":\"v0.2.0\",\"\(flag)\":true}".utf8)
+            XCTAssertEqual(UpdateChecker.evaluate(data: data, status: 200, currentVersion: "0.1.24"), .unavailable)
+        }
+    }
+
     func testVersionComparisonUsesNumericComponents() {
         func payload(_ tag: String) -> Data { Data("{\"tag_name\":\"\(tag)\"}".utf8) }
         XCTAssertEqual(UpdateChecker.evaluate(data: payload("v0.1.17"), status: 200, currentVersion: "0.1.16"), .available("v0.1.17", nil))

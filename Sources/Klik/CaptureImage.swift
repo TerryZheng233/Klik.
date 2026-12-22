@@ -473,6 +473,46 @@ final class CaptureImage {
         drawTopDown(image, in: context)
     }
 
+    func windowImage(for target: WindowSnap, isolated: CGImage?) -> CGImage? {
+        switch target.source {
+        case .display:
+            return image.cropping(to: pixelRect(for: target.frame))
+        case .isolatedWindow:
+            return isolated
+        case .visibleWindow:
+            guard let isolated, let crop = image.cropping(to: pixelRect(for: target.frame)),
+                  crop.width == isolated.width, crop.height == isolated.height else { return isolated }
+            return Self.frozenPixels(crop, inside: isolated)
+        }
+    }
+
+    // Use the exact display frame for moving content, but never copy the desktop
+    // through a window's rounded corners, clear holes or translucent pixels.
+    private static func frozenPixels(_ crop: CGImage, inside window: CGImage) -> CGImage {
+        let width = window.width, height = window.height
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        guard let alpha = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                    bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                    bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue),
+              let pixels = alpha.data?.assumingMemoryBound(to: UInt8.self) else { return window }
+        alpha.draw(window, in: rect)
+        var opaque = true
+        for i in 0..<(width * height) where pixels[i] != 255 {
+            pixels[i] = 0
+            opaque = false
+        }
+        if opaque { return crop }
+
+        guard let mask = alpha.makeImage(),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: crop.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return window }
+        context.draw(window, in: rect)
+        context.clip(to: rect, mask: mask)
+        context.draw(crop, in: rect)
+        return context.makeImage() ?? window
+    }
+
     fileprivate func drawMosaic(in context: CGContext) {
         if let pixelated {
             drawTopDown(pixelated, in: context)

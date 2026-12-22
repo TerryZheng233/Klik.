@@ -6,6 +6,51 @@ import XCTest
 
 final class CapturePanelTests: XCTestCase {
     @MainActor
+    func testFullScreenWindowControlsStayBelowMenuBarAndExportTheFrozenPixels() async throws {
+        _ = NSApplication.shared
+        let screen = try XCTUnwrap(NSScreen.main)
+        let frame = screen.frame
+        let top = max(screen.safeAreaInsets.top, frame.maxY - screen.visibleFrame.maxY, NSStatusBar.system.thickness)
+        let window = CGRect(x: 0, y: top, width: frame.width, height: frame.height - top)
+        let target = WindowSnap(id: 42, frame: window, source: .display)
+        let bitmap = try XCTUnwrap(CaptureImage.bitmap(width: Int(frame.width) * 2, height: Int(frame.height) * 2))
+        bitmap.setFillColor(NSColor.systemBlue.cgColor)
+        bitmap.fill(CGRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height))
+        bitmap.setFillColor(NSColor.orange.cgColor)
+        bitmap.fill(CGRect(x: bitmap.width - 20, y: 0, width: 20, height: bitmap.height))
+        let frozen = try XCTUnwrap(bitmap.makeImage())
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        var outcomes: [CapturePanel.Outcome] = []
+        let panel = CapturePanel(frame: frame, image: frozen, windowTargets: [target],
+                                 pasteboard: board) { outcomes.append($0) }
+        defer { panel.orderOut(nil) }
+        XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+        let canvas = try XCTUnwrap(panel.contentView as? CaptureView)
+        let point = CGPoint(x: frame.width / 2, y: frame.height / 2)
+        panel.sendEvent(try space(.keyDown))
+        canvas.mouseDown(with: try mouse(.leftMouseDown, at: point, in: panel))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, at: point, in: panel))
+        panel.sendEvent(try space(.keyUp))
+        let toolbar = try XCTUnwrap(canvas.subviews.first { $0 is NSVisualEffectView })
+        let tick = try XCTUnwrap(toolbar.subviews.compactMap { $0 as? HoverButton }.first {
+            $0.action == NSSelectorFromString("confirm")
+        })
+        XCTAssertFalse(toolbar.isHidden)
+        XCTAssertGreaterThanOrEqual(toolbar.frame.minY, top + 5)
+        let hover = tick.convert(CGPoint(x: tick.bounds.midX, y: tick.bounds.midY), to: nil)
+        canvas.updatePointer(at: hover)
+        tick.setHovered(true)
+        XCTAssertTrue(outcomes.isEmpty)
+        XCTAssertNil(board.data(forType: .png))
+        tick.performClick(nil)
+        try await waitForCaptureExport(canvas)
+        XCTAssertEqual(outcomes, [.exported])
+        let expected = try XCTUnwrap(frozen.cropping(to: window.applying(.init(scaleX: 2, y: 2))))
+        XCTAssertEqual(board.data(forType: .png), CaptureImage.png(expected))
+    }
+
+    @MainActor
     func testNormalCaptureHasNoCropButton() throws {
         _ = NSApplication.shared
         let panel = CapturePanel(frame: CGRect(x: -2000, y: -2000, width: 640, height: 480),
@@ -175,7 +220,7 @@ final class CapturePanelTests: XCTestCase {
     func testWindowSelectionModeDoesNotStickAfterMovingBetweenDisplays() throws {
         _ = NSApplication.shared
         let image = try testImage()
-        let target = WindowSnap(id: 1, frame: CGRect(x: 100, y: 100, width: 200, height: 200), usesDesktopImage: true)
+        let target = WindowSnap(id: 1, frame: CGRect(x: 100, y: 100, width: 200, height: 200), source: .display)
         let first = CapturePanel(frame: CGRect(x: -2000, y: -2000, width: 640, height: 480),
                                  image: image, windowTargets: [target]) { _ in }
         let second = CapturePanel(frame: CGRect(x: -1360, y: -2000, width: 640, height: 480),
@@ -295,8 +340,8 @@ final class CapturePanelTests: XCTestCase {
         let target = WindowSnap(id: 123, frame: CGRect(x: -180, y: 40, width: 500, height: 400))
         var scrollRegions: [CGRect] = []
         let panel = CapturePanel(frame: CGRect(x: -2000, y: -2000, width: 640, height: 480),
-                                 image: image, windowTargets: [target], strings: strings,
-                                 captureWindow: { _ in image }, startScrollCapture: { scrollRegions.append($0) }) { _ in }
+                                 image: image, windowTargets: [target], windowImages: [target.id: image], strings: strings,
+                                 startScrollCapture: { scrollRegions.append($0) }) { _ in }
         defer { panel.orderOut(nil) }
         let canvas = try XCTUnwrap(panel.contentView)
         func scrollButton(in view: NSView) -> NSButton? {
@@ -731,21 +776,21 @@ final class CapturePanelTests: XCTestCase {
     }
 
     @MainActor
-    func testDoubleClickCopiesWindowBeforeAndAfterCaptureCompletes() async throws {
+    func testDoubleClickCopiesBothVisibleAndObscuredWindows() async throws {
         _ = NSApplication.shared
         let image = try testImage()
-        for delay in [0, 200] {
+        let bitmap = try XCTUnwrap(CaptureImage.bitmap(width: 160, height: 160))
+        bitmap.setFillColor(NSColor.orange.cgColor)
+        bitmap.fill(CGRect(x: 0, y: 0, width: 160, height: 160))
+        let window = try XCTUnwrap(bitmap.makeImage())
+        for source in [WindowSnap.Source.display, .visibleWindow, .isolatedWindow] {
             let board = NSPasteboard.withUniqueName()
             defer { board.releaseGlobally() }
             let exported = expectation(description: "Window copied")
-            let target = WindowSnap(id: 123, frame: CGRect(x: 400, y: 80, width: 160, height: 160))
+            let target = WindowSnap(id: 123, frame: CGRect(x: 400, y: 80, width: 160, height: 160), source: source)
             let panel = CapturePanel(frame: CGRect(x: -2_000, y: -2_000, width: 640, height: 480),
                                      image: image, windowTargets: [target],
-                                     captureWindow: { id in
-                                         XCTAssertEqual(id, target.id)
-                                         try await Task.sleep(for: .milliseconds(100))
-                                         return image
-                                     }, pasteboard: board) { outcome in
+                                     windowImages: [target.id: window], pasteboard: board) { outcome in
                 XCTAssertEqual(outcome, .exported)
                 exported.fulfill()
             }
@@ -755,17 +800,17 @@ final class CapturePanelTests: XCTestCase {
             panel.sendEvent(try space(.keyDown))
             canvas.mouseDown(with: try mouse(.leftMouseDown, at: point, in: panel))
             canvas.mouseUp(with: try mouse(.leftMouseUp, at: point, in: panel))
-            if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
             canvas.mouseDown(with: try mouse(.leftMouseDown, at: point, in: panel, count: 2))
             canvas.mouseUp(with: try mouse(.leftMouseUp, at: point, in: panel, count: 2))
             XCTAssertTrue(panel.isExporting)
             await fulfillment(of: [exported], timeout: 2)
-            XCTAssertNotNil(board.data(forType: .png))
+            let expected = source == .isolatedWindow ? window : try XCTUnwrap(image.cropping(to: target.frame))
+            XCTAssertEqual(board.data(forType: .png), CaptureImage.png(expected))
         }
     }
 
     @MainActor
-    func testReturnWhileWindowLoadsCopiesItOnceAndEscapeCanStillCancel() async throws {
+    func testImmediateReturnCopiesFrozenWindowOnceAndEscapeCanStillCancel() async throws {
         _ = NSApplication.shared
         let target = WindowSnap(id: 123, frame: CGRect(x: 400, y: 80, width: 160, height: 160))
         let windowImage = try XCTUnwrap(CaptureImage.bitmap(width: 320, height: 320)?.makeImage())
@@ -776,7 +821,7 @@ final class CapturePanelTests: XCTestCase {
             var outcomes: [CapturePanel.Outcome] = []
             let panel = CapturePanel(frame: CGRect(x: -2000, y: -2000, width: 640, height: 480),
                                      image: try testImage(), windowTargets: [target],
-                                     captureWindow: { _ in windowImage }, pasteboard: board) { outcomes.append($0) }
+                                     windowImages: [target.id: windowImage], pasteboard: board) { outcomes.append($0) }
             defer { panel.orderOut(nil) }
             let canvas = try XCTUnwrap(panel.contentView as? CaptureView)
             let point = CGPoint(x: 450, y: 320)
@@ -806,17 +851,41 @@ final class CapturePanelTests: XCTestCase {
     }
 
     @MainActor
+    func testUnavailableWindowKeepsCaptureOpenAndNeverCopiesTheDesktop() throws {
+        _ = NSApplication.shared
+        let target = WindowSnap(id: 1, frame: CGRect(x: 400, y: 80, width: 160, height: 160))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("keep", forType: .string)
+        var outcomes: [CapturePanel.Outcome] = []
+        let panel = CapturePanel(frame: CGRect(x: -2000, y: -2000, width: 640, height: 480),
+                                 image: try testImage(), windowTargets: [target],
+                                 pasteboard: board) { outcomes.append($0) }
+        defer { panel.orderOut(nil) }
+        let canvas = try XCTUnwrap(panel.contentView as? CaptureView)
+        let point = CGPoint(x: 450, y: 320)
+        panel.sendEvent(try space(.keyDown))
+        canvas.mouseDown(with: try mouse(.leftMouseDown, at: point, in: panel))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, at: point, in: panel))
+        panel.sendEvent(try space(.keyUp))
+        canvas.export(.clipboard)
+        XCTAssertTrue(canvas.canSnapToWindow)
+        XCTAssertFalse(canvas.isExporting)
+        XCTAssertTrue(outcomes.isEmpty)
+        XCTAssertEqual(board.string(forType: .string), "keep")
+        canvas.cancel()
+        XCTAssertEqual(outcomes, [.cancelled])
+    }
+
+    @MainActor
     func testHeldSpaceDoesNotReachFirstResponderAfterSelectingWindow() async throws {
         _ = NSApplication.shared
         let image = try testImage()
-        let captured = expectation(description: "Window captured")
         let target = WindowSnap(id: 123, frame: CGRect(x: 400, y: 80, width: 160, height: 160))
         let panel = CapturePanel(frame: CGRect(x: -2_000, y: -2_000, width: 640, height: 480),
-                                 image: image, windowTargets: [target], captureWindow: { id in
-                                     XCTAssertEqual(id, target.id)
-                                     captured.fulfill()
-                                     return image
-                                 }) { _ in XCTFail("Capture closed") }
+                                 image: image, windowTargets: [target], windowImages: [target.id: image]) { _ in
+            XCTFail("Capture closed")
+        }
         defer { panel.orderOut(nil) }
         let canvas = try XCTUnwrap(panel.contentView)
         let responder = SpaceKeyTestResponder(frame: .zero)
@@ -830,9 +899,9 @@ final class CapturePanelTests: XCTestCase {
         XCTAssertTrue(panel.makeFirstResponder(responder))
         let repeatEvent = try space(.keyDown, isRepeat: true)
         panel.sendEvent(repeatEvent)
-        XCTAssertEqual(responder.spaceKeyDowns, 0, "Space leaked while capturing the window")
+        XCTAssertEqual(responder.spaceKeyDowns, 0, "Space leaked immediately after selecting a window")
 
-        await fulfillment(of: [captured], timeout: 2)
+        await Task.yield()
         panel.sendEvent(repeatEvent)
         XCTAssertEqual(responder.spaceKeyDowns, 0, "Space leaked after the selection was ready")
 
@@ -850,7 +919,7 @@ final class CapturePanelTests: XCTestCase {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         var outcome: CapturePanel.Outcome?
-        let menu = WindowSnap(id: 0, frame: CGRect(x: 400, y: 80, width: 160, height: 160), usesDesktopImage: true)
+        let menu = WindowSnap(id: 0, frame: CGRect(x: 400, y: 80, width: 160, height: 160), source: .display)
         let panel = CapturePanel(frame: CGRect(x: -2_000, y: -2_000, width: 640, height: 480),
                                  image: image, windowTargets: [menu], pasteboard: board) { outcome = $0 }
         defer { panel.orderOut(nil) }
@@ -881,11 +950,7 @@ final class CapturePanelTests: XCTestCase {
         let image = try XCTUnwrap(context.makeImage())
         let target = WindowSnap(id: 1, frame: CGRect(x: 400, y: 80, width: 160, height: 160))
         let panel = CapturePanel(frame: CGRect(origin: CGPoint(x: -2_000, y: -2_000), size: size),
-                                 image: image, windowTargets: [target],
-                                 captureWindow: { _ in
-                                     XCTFail("The click did not hit the window")
-                                     return image
-                                 }) { _ in
+                                 image: image, windowTargets: [target], windowImages: [target.id: image]) { _ in
             XCTFail("The capture should stay open")
         }
         defer { panel.orderOut(nil) }

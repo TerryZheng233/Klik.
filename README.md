@@ -41,12 +41,14 @@ I love how easy it is to take a screenshot in WeChat. But confirming one always 
 | **Double-click** | Copy an empty part of the selection when no annotation tool is active. Double-click text to edit it. Hold Space and double-click to copy a window |
 | **Enter** or **✓** | Copy the screenshot with your annotations |
 | **Save PNG button (↓)** | Save a PNG in the selected folder (Downloads by default) |
-| **Esc** or **×** | Cancel the capture |
-| **⌘Z** | Undo your last annotation |
-| **⇧⌘Z** | Redo an annotation you just undid |
+| **Esc** | Dismiss an open picker or prompt, or leave text editing. Press Esc with no editor or prompt open to cancel the capture |
+| **×** on the toolbar | Cancel the capture |
+| **⌘Z** or **⇧⌘Z** | Undo or redo edits in the active text field, or annotations when you’re outside the field |
 | **Recognize Text** | Recognize text on this Mac, then review or edit it before copying |
 | **Scroll over the capture** | Adjust the selected annotation or current tool’s size |
 | **Hold Shift while drawing** | Draw a straight pen or mosaic stroke, a circle, a square, or an arrow snapped to 45° |
+
+For a video call or a moving scene, press your shortcut at the moment you want to keep. Klik freezes the image when capture starts. You can then select a window, add annotations and press **✓** without advancing the frame.
 
 Want to capture a partly covered window? Hold **Space**, point to any visible part, and click to select the full window. A magnifier appears as you drag or adjust a selection, so you can line up the edges. With no annotation tool selected, move the pointer inside the selection and drag to reposition it. If you have multiple displays, move the pointer to the display you want to capture.
 
